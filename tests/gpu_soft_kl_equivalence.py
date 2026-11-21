@@ -38,6 +38,7 @@ p.add_argument("--L", type=int, default=1024)
 p.add_argument("--temperature", type=float, default=1.1)
 p.add_argument("--lora_b_std", type=float, default=1e-3, help="perturb LoRA B so A-grads are non-zero")
 p.add_argument("--out", default="outputs/gpu_equivalence.json")
+p.add_argument("--legacy_padded", action="store_true", help="test the old padded forward instead of the packed one")
 args = p.parse_args()
 
 torch.manual_seed(0)
@@ -91,22 +92,23 @@ def make_stub(soft_kl, token_clip=None, fp32=False, log_kl=False):
         jsd_token_clip=None, use_ema_teacher=False, fixed_teacher=True,
         accelerator=SimpleNamespace(unwrap_model=lambda m: m),
         _metrics={"train": defaultdict(list)},
-        generalized_jsd_loss=OPSDTrainer.generalized_jsd_loss,
+        generalized_jsd_loss=OPSDTrainer.generalized_jsd_loss, packed_attention=not args.legacy_padded,
     )
+    s._completion_forward = MethodType(OPSDTrainer._completion_forward, s)
     s._compute_soft_kl_loss = MethodType(OPSDTrainer._compute_soft_kl_loss, s)
     return s
 
 
+_REF = make_stub(True)  # only used for its _completion_forward (same packed/padded mode as the trainer)
+
+
 def exact_per_token_kl():
     """Reference per-token KL(q||p) [B, C]: fp32 logits from the post-norm hidden states. Student with grad."""
-    with capture_final_hidden(causal_lm) as hs:
-        model(input_ids=inputs["student_input_ids"], attention_mask=inputs["student_attention_mask"],
-              logits_to_keep=1)
-    with torch.no_grad(), model.disable_adapter(), capture_final_hidden(causal_lm) as ht:
-        model(input_ids=inputs["teacher_input_ids"], attention_mask=inputs["teacher_attention_mask"],
-              logits_to_keep=1)
-    h_s = hs[-1][:, sp - 1 : -1].float()
-    h_t = ht[-1][:, tp - 1 : -1].float()
+    h_s = _REF._completion_forward(model, inputs["student_input_ids"], inputs["student_attention_mask"],
+                                   sp, "hidden", causal_lm).float()
+    with torch.no_grad(), model.disable_adapter():
+        h_t = _REF._completion_forward(model, inputs["teacher_input_ids"], inputs["teacher_attention_mask"],
+                                       tp, "hidden", causal_lm).float()
     ls = F.log_softmax((h_s @ W32.T) / TAU, -1)
     with torch.no_grad():
         lt = F.log_softmax((h_t @ W32.T) / TAU, -1)
@@ -136,7 +138,7 @@ def compare(name, g_ref, g_new, floor=None):
     return ok
 
 
-print(f"model={model_name} B={s_ids.shape[0]} L={args.L} valid_tokens={int(mask.sum())} "
+print(f"packed={not args.legacy_padded} model={model_name} B={s_ids.shape[0]} L={args.L} valid_tokens={int(mask.sum())} "
       f"seq S/T={s_ids.shape[1]}/{t_ids.shape[1]}")
 results = []
 

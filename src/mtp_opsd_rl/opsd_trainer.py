@@ -63,6 +63,7 @@ from trl.trainer.utils import (
 from trl.experimental.gold.gold_config import GOLDConfig
 from data_collator import SelfDistillationDataCollator
 from soft_kl import soft_kl_loss
+from packing import pack, predictor_rows
 
 
 @contextmanager
@@ -161,6 +162,7 @@ class OPSDTrainer(SFTTrainer):
         soft_kl_token_clip: float | None = None,
         soft_kl_log_kl: bool = False,
         soft_kl_fp32: bool = False,
+        packed_attention: bool = True,
     ):
         self.model_name_or_path = model if isinstance(model, str) else model.config._name_or_path
         self.model_revision = getattr(args, "student_model_revision", None)
@@ -214,6 +216,13 @@ class OPSDTrainer(SFTTrainer):
         self.soft_kl_token_clip = soft_kl_token_clip
         self.soft_kl_log_kl = soft_kl_log_kl
         self.soft_kl_fp32 = soft_kl_fp32
+        # Padding-free forwards (flash-attn varlen / cu_seqlens): correct per-row positions,
+        # first completion token predicted from the last REAL prompt token (see packing.py)
+        self.packed_attention = packed_attention
+        if packed_attention and getattr(self.model.config, "_attn_implementation", None) != "flash_attention_2":
+            warnings.warn("packed_attention needs attn_implementation=flash_attention_2; falling back to the padded "
+                          "forward (RoPE positions jump over prompt padding).")
+            self.packed_attention = False
         if self.soft_kl:
             if self.beta != 0:
                 raise ValueError("soft_kl reproduces forward KL only; use --beta 0")
@@ -676,13 +685,11 @@ class OPSDTrainer(SFTTrainer):
         shifted_labels = inputs["labels"][:, student_prompt_len:]
 
         # === STUDENT FORWARD - Extract log-probs immediately ===
-        outputs_student = model(
-            input_ids=inputs["student_input_ids"],
-            attention_mask=inputs["student_attention_mask"],
-        )
-
         # Extract only what we need and convert to log-probs immediately
-        student_logits = outputs_student.logits[:, student_prompt_len - 1 : -1, :]
+        student_logits = self._completion_forward(
+            model, inputs["student_input_ids"], inputs["student_attention_mask"], student_prompt_len, "logits"
+        )
+        outputs_student = None
 
         if self.use_thinking_machines_loss:
             # For reverse KL, we only need log-probs of sampled tokens
@@ -721,12 +728,10 @@ class OPSDTrainer(SFTTrainer):
             adapter_context = nullcontext()
 
         with torch.no_grad(), adapter_context:
-            outputs_teacher = model(
-                input_ids=inputs["teacher_input_ids"],
-                attention_mask=inputs["teacher_attention_mask"],
+            teacher_logits = self._completion_forward(
+                model, inputs["teacher_input_ids"], inputs["teacher_attention_mask"], teacher_prompt_len, "logits"
             )
-
-            teacher_logits = outputs_teacher.logits[:, teacher_prompt_len - 1 : -1, :]
+            outputs_teacher = None
 
             if self.use_thinking_machines_loss:
                 teacher_log_probs = F.log_softmax(teacher_logits / self.temperature, dim=-1)
@@ -792,6 +797,31 @@ class OPSDTrainer(SFTTrainer):
         else:
             return loss
 
+    def _completion_forward(self, model, input_ids, attention_mask, start, want, causal_lm=None):
+        """Per-completion-slot model outputs [B, L-start, X] for slots t in [start, L).
+
+        want="logits": logits predicting each slot (X = V);  want="hidden": post-norm hidden (X = d).
+        Legacy (padded): row t-1 of the padded forward, i.e. the repo's [:, start-1:-1] slice.
+        Packed: padding-free varlen forward; the predictor of slot t is the previous REAL token
+        of the same row, with positions restarting at 0 per row (matches vLLM generation).
+        """
+        hidden = want == "hidden"
+        extra = {"logits_to_keep": 1} if hidden else {}
+        if not self.packed_attention:
+            if hidden:
+                with capture_final_hidden(causal_lm) as store:
+                    model(input_ids=input_ids, attention_mask=attention_mask, **extra)
+                return store[-1][:, start - 1 : -1]
+            return model(input_ids=input_ids, attention_mask=attention_mask).logits[:, start - 1 : -1]
+
+        kwargs, rank, cu = pack(input_ids, attention_mask)
+        rows, _ = predictor_rows(rank, attention_mask, cu, start)
+        if hidden:
+            with capture_final_hidden(causal_lm) as store:
+                model(attention_mask=None, **kwargs, **extra)
+            return store[-1][0][rows]                                       # [B, C, d]
+        return model(attention_mask=None, **kwargs).logits[0][rows]         # [B, C, V]
+
     def _compute_soft_kl_loss(self, model, inputs, return_outputs=False):
         """Forward KL(teacher || student) via the KL gradient-recovery trick.
 
@@ -808,13 +838,9 @@ class OPSDTrainer(SFTTrainer):
         W = causal_lm.lm_head.weight.detach()                               # frozen head [V, d]
 
         # Student: with grad. logits_to_keep=1 -> lm_head runs on the last position only.
-        with capture_final_hidden(causal_lm) as hs:
-            model(
-                input_ids=inputs["student_input_ids"],
-                attention_mask=inputs["student_attention_mask"],
-                logits_to_keep=1,
-            )
-        h_s = hs[-1][:, sp - 1 : -1]                                       # [B, C, d] (tau applied in soft_kl_loss)
+        h_s = self._completion_forward(                                     # [B, C, d] (tau applied in soft_kl_loss)
+            model, inputs["student_input_ids"], inputs["student_attention_mask"], sp, "hidden", causal_lm
+        )
 
         # Teacher: same model + privileged context, no grad (same context logic as the explicit path)
         if self.use_ema_teacher:
@@ -823,13 +849,10 @@ class OPSDTrainer(SFTTrainer):
             adapter_context = self.accelerator.unwrap_model(model).disable_adapter()
         else:
             adapter_context = nullcontext()
-        with torch.no_grad(), adapter_context, capture_final_hidden(causal_lm) as ht:
-            model(
-                input_ids=inputs["teacher_input_ids"],
-                attention_mask=inputs["teacher_attention_mask"],
-                logits_to_keep=1,
+        with torch.no_grad(), adapter_context:
+            h_t = self._completion_forward(                                 # [B, C, d]
+                model, inputs["teacher_input_ids"], inputs["teacher_attention_mask"], tp, "hidden", causal_lm
             )
-        h_t = ht[-1][:, tp - 1 : -1]                                       # [B, C, d]
 
         if h_s.shape != h_t.shape:
             raise RuntimeError(f"student/teacher completion misaligned: {tuple(h_s.shape)} vs {tuple(h_t.shape)}")
@@ -1569,6 +1592,10 @@ class OPSDTrainer(SFTTrainer):
                 "loss_delta_gb": round((torch.cuda.max_memory_allocated() - mem_base) / gb, 3),
                 "reserved_peak_gb": round(torch.cuda.max_memory_reserved() / gb, 3),
                 "loss_fwd_bwd_s": round(time.time() - t0, 3),
+                "loss": float(loss.detach()),
+                "kl_last": (self._metrics["train"]["soft_kl/kl_mean"][-1]
+                            if self._metrics["train"].get("soft_kl/kl_mean") else None),
+                "packed": bool(getattr(self, "packed_attention", False)),
             }
             print("MEMPROF " + json.dumps(rec), flush=True)
 

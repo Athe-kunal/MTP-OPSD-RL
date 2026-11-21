@@ -4,13 +4,15 @@
 # Paper LR schedule = linear decay over ~28k steps (30 epochs) -> still 99.6% of peak at step 100,
 # so for a 100-step run we use a constant LR.
 #
-# Usage (from repo root):  METHOD=explicit|soft_kl GPU=2 PORT=12960 bash src/mtp_opsd_rl/scripts/train_opsd_1b_1gpu.sh
+# Usage (from repo root):  METHOD=explicit|soft_kl GPU=2 PORT=12960 [LR=5e-6] [MAXC=1024] [JSD_CLIP=0.05 (explicit; 0=off)] [STUDENT_THINKING=False] [PACKED=True] [RUN=name] bash src/mtp_opsd_rl/scripts/train_opsd_1b_1gpu.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 REPO_ROOT="$(cd ../.. && pwd)"
 METHOD="${METHOD:?set METHOD=explicit or soft_kl}"
 GPU="${GPU:?set GPU}"
 PORT="${PORT:-12960}"
+NPROC=$(( $(tr -cd , <<< "$GPU" | wc -c) + 1 ))   # number of GPUs in GPU=0,1,...
+GA=$(( 32 / (4 * NPROC) ))                         # keep effective batch = 32 (4 per device)
 MAX_STEPS="${MAX_STEPS:-100}"
 EXP="${EXP:-$REPO_ROOT/outputs/opsd_1.7b}"
 RUN="${RUN:-qwen3_1.7b_${METHOD}}"
@@ -20,30 +22,30 @@ export WANDB_MODE=disabled
 export TRL_EXPERIMENTAL_SILENCE=1
 
 if [[ "$METHOD" == "explicit" ]]; then
-  LOSS_ARGS=(--jsd_token_clip 0.05)                       # repo loss: explicit forward KL, per-vocab-entry clip
+  LOSS_ARGS=(--jsd_token_clip "${JSD_CLIP:-0.05}")                       # repo loss: explicit forward KL, per-vocab-entry clip
 elif [[ "$METHOD" == "soft_kl" ]]; then
-  LOSS_ARGS=(--jsd_token_clip 0 --soft_kl --soft_kl_fp32 --soft_kl_log_kl)   # exact forward-KL grad, no clip
+  LOSS_ARGS=(--jsd_token_clip 0 --soft_kl --soft_kl_fp32 --soft_kl_log_kl --soft_kl_token_clip "${TOKEN_CLIP:-0}")   # exact forward-KL grad, no clip
 else
   echo "unknown METHOD=$METHOD"; exit 1
 fi
 
 "$REPO_ROOT/.venv/bin/accelerate" launch \
     --config_file accelerate.yaml \
-    --num_processes 1 \
-    --gradient_accumulation_steps 8 \
+    --num_processes "$NPROC" \
+    --gradient_accumulation_steps "$GA" \
     --main_process_port "$PORT" \
     opsd_train.py \
     --model_name_or_path Qwen/Qwen3-1.7B \
-    --learning_rate 5e-6 \
+    --learning_rate "${LR:-5e-6}" \
     --lr_scheduler_type constant \
     --max_grad_norm 0.1 \
     --per_device_train_batch_size 4 \
     --gradient_checkpointing \
-    --gradient_accumulation_steps 8 \
+    --gradient_accumulation_steps "$GA" \
     --output_dir "$EXP/ckpt" \
     --run_config "$RUN" \
     --max_steps "$MAX_STEPS" \
-    --max_completion_length 1024 \
+    --max_completion_length "${MAXC:-1024}" \
     --save_steps 25 \
     --save_only_model \
     --logging_steps 1 \
@@ -64,6 +66,8 @@ fi
     --top_k 20 \
     --lmbda 1 \
     --fixed_teacher \
+    --student_thinking "${STUDENT_THINKING:-False}" \
+    --packed_attention "${PACKED:-True}" \
     --report_to tensorboard \
     --logging_dir "$EXP/tb/$RUN" \
     "${LOSS_ARGS[@]}"

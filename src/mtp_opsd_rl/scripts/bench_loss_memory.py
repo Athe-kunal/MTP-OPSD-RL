@@ -32,6 +32,7 @@ p.add_argument("--methods", nargs="+", default=["explicit", "soft_kl"])
 p.add_argument("--reps", type=int, default=3, help="timed repetitions per config (after 1 warm-up)")
 p.add_argument("--jsd_token_clip", type=float, default=0.05)
 p.add_argument("--out", default="outputs/bench_memory_once/results.json")
+p.add_argument("--legacy_padded", action="store_true", help="use the old padded forward instead of the packed one")
 args = p.parse_args()
 
 data = torch.load(args.rollouts)
@@ -61,8 +62,9 @@ def make_stub(method):
         jsd_token_clip=args.jsd_token_clip, use_ema_teacher=False, fixed_teacher=True,
         accelerator=SimpleNamespace(unwrap_model=lambda m: m),
         _metrics={"train": defaultdict(list)},
-        generalized_jsd_loss=OPSDTrainer.generalized_jsd_loss,
+        generalized_jsd_loss=OPSDTrainer.generalized_jsd_loss, packed_attention=not args.legacy_padded,
     )
+    s._completion_forward = MethodType(OPSDTrainer._completion_forward, s)
     s._compute_soft_kl_loss = MethodType(OPSDTrainer._compute_soft_kl_loss, s)
     return s
 

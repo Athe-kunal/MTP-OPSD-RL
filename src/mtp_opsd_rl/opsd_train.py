@@ -118,6 +118,12 @@ class CustomScriptArguments(ScriptArguments):
         default=False,
         metadata={"help": "Run soft_kl CE matmuls in fp32 (avoids bf16 cancellation between the two CE gradients)."},
     )
+    packed_attention: bool = field(
+        default=True,
+        metadata={"help": "Padding-free forwards via flash-attn varlen (cu_seqlens): per-row positions restart at 0 "
+                          "(no RoPE gap from prompt padding) and the first completion token is predicted from the last real "
+                          "prompt token. Requires flash_attention_2."},
+    )
     teacher_thinking: bool = field(
         default=True,
         metadata={
@@ -310,6 +316,7 @@ if __name__ == "__main__":
         soft_kl_token_clip=script_args.soft_kl_token_clip if script_args.soft_kl_token_clip > 0 else None,
         soft_kl_log_kl=script_args.soft_kl_log_kl,
         soft_kl_fp32=script_args.soft_kl_fp32,
+        packed_attention=script_args.packed_attention,
     )
 
     if training_args.eval_strategy != "no":
