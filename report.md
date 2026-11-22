@@ -45,6 +45,16 @@ In a real OPSD run, vLLM (colocated, 60% of the GPU) + model already hold ≈ 50
 | 4096 | **OOM** — failed allocating 4.6 GB more | **trains**, 69.5 GB (non-thinking); 64–67 GB per GPU (thinking student, 2-GPU DDP) |
 
 So on this hardware the repo's loss is capped at 1024 completion tokens; soft-KL removes that cap.
+
+**Thinking-student training runs** (packed forward, batch 4 per device, measured per micro-step during real training; `outputs/think_sweep/logs/`):
+
+| Run | Completion cap | loss adds | peak allocated | peak reserved | s/step |
+|---|---|---|---|---|---|
+| OPSD (explicit, repo clip) | 1024 | **12.1 GB** | 62.6 GB | 63.8 GB | 53 (1 GPU) |
+| soft-KL fp32 (+ KL logging) | 1024 | **4.7 GB** | 55.2 GB | 56.0 GB | 61 (1 GPU) |
+| soft-KL fp32 (+ KL logging) | 4096 | **6.4 GB** | 56.9 GB | 58.5 GB | 124 (2-GPU DDP) |
+
+Soft-KL at 4096 tokens needs about half the loss memory of OPSD at 1024. OPSD at 4096 is not run (OOM at batch 4, §2 table).
 Logs: `outputs/opsd_1.7b/logs/oomcheck_explicit_len{2048,4096}.log`.
 
 ---
