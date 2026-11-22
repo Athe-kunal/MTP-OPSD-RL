@@ -114,3 +114,68 @@ has zero gradient exactly when $KL_i > c$, so clipping is an on/off mask per tok
 `max_grad_norm` rescales the whole summed gradient (fixes step size, not direction); token clipping
 removes tokens before the sum (changes direction). With AdamW, a uniform rescaling of the gradient
 barely changes the step size anyway, so the two are not substitutes.
+
+---
+
+## 4. Thinking-student experiment: OPSD@1024 vs soft-KL@1024 vs soft-KL@4096
+
+**Setup.** Qwen3-1.7B, OpenThoughts math 30k, thinking-mode student **and** teacher (templates match),
+packed forward (padding fix), LoRA r=64, effective batch 32, 100 steps. OPSD = repo loss (explicit forward KL,
+per-entry clip 0.05, lr 5e-6); soft-KL = exact forward KL, no clip, fp32 CEs, lr 2e-6. Single training run each.
+
+**Eval.** Step-100 checkpoints, AIME24 + AIME25 + HMMT25 (90 problems) in one vLLM call per model, LoRA served
+unmerged, thinking mode, Avg@12, T=1.0, top-p 0.95, 38,912 new tokens (`src/mtp_opsd_rl/eval/eval_combined.py`).
+Base model from the earlier per-benchmark eval with the same protocol (base is not trained, so the padding fix
+does not affect it). Raw results: `outputs/think_sweep/eval_combined/`.
+
+**Training rollouts.** At 1024 tokens a thinking rollout almost never finishes (closes `</think>`: OPSD 0.7%,
+soft-KL 4.0%), so both 1024 runs distill only the opening of the reasoning. At 4096, 56.5% close `</think>` and
+44.7% reach a `\boxed{}` answer — the only run trained on complete reasoning.
+
+### Results (Avg@12 %, pass@12 / maj@12)
+
+| Model | AIME24 | AIME25 | HMMT25 | **all 90** | mean tokens | truncated at 38.9k | deliberation markers / 1k tok |
+|---|---|---|---|---|---|---|---|
+| base | 49.2 (77/73) | 34.2 (63/47) | 23.6 (57/27) | **35.6** (66/49) | 18.5k | — | 16.3 |
+| OPSD, 1024 | 43.9 (80/70) | 30.8 (60/40) | 25.0 (53/30) | **33.2** (64/47) | 21.2k | 6.8% | **10.4** |
+| soft-KL, 1024 | 43.6 (77/63) | 32.5 (60/37) | 19.2 (40/23) | **31.8** (59/41) | 14.8k | 0.3% | 16.9 |
+| soft-KL, 4096 | 39.7 (73/47) | 29.4 (53/37) | 22.2 (47/27) | **30.5** (58/37) | 14.4k | 0.1% | 16.0 |
+
+Paired per-problem comparison over all 90 problems (Avg@12 points, 95% bootstrap CI; `*` excludes 0):
+
+| Comparison | diff | 95% CI | problems better / worse |
+|---|---|---|---|
+| OPSD@1024 − base | −2.4 | [−5.6, +0.6] | 21 / 25 |
+| soft-KL@1024 − base | −3.9 * | [−6.8, −1.0] | 18 / 29 |
+| soft-KL@4096 − base | −5.2 * | [−8.2, −2.4] | 11 / 35 |
+| soft-KL@1024 − OPSD@1024 | −1.5 | [−4.6, +1.6] | 22 / 28 |
+| soft-KL@4096 − OPSD@1024 | −2.8 * | [−5.6, −0.0] | 13 / 30 |
+| soft-KL@4096 − soft-KL@1024 | −1.3 | [−3.9, +1.3] | 19 / 30 |
+
+### Reading
+
+- **Thinking-mode self-distillation hurts the thinking model.** All three recipes score below base; the two
+  soft-KL runs significantly so. This matches "Rethinking On-Policy Self-Distillation for Thinking Models"
+  (arXiv 2607.05184), which reports OPSD lowering accuracy for thinking models (Qwen3-1.7B: −6.4 points).
+- **The two losses change behaviour in opposite directions.** True forward KL (soft-KL) **shortens** reasoning
+  by ~20% (18.5k → 14.4–14.8k tokens) while keeping the deliberation-marker rate (~16/1k tokens), i.e. fewer
+  total verification steps per answer — consistent with the "full solutions compress responses" effect in that
+  paper. The repo's per-entry clipped loss **lengthens** reasoning (21.2k, 6.8% hit the 38.9k cap) but cuts
+  deliberation markers by 36% (16.3 → 10.4 per 1k tokens).
+- **Longer distillation context did not help.** soft-KL@4096 vs @1024: −1.3 [−3.9, +1.3] — no significant
+  difference (so no significant degradation from 4× context either), but no gain, despite the 4096 run being
+  the only one distilled on complete reasoning traces.
+- **Memory claim stands independently of accuracy:** soft-KL@4096 trains with ~half the loss memory of OPSD@1024
+  (§2).
+
+**Caveats.** One training run per recipe (CIs cover evaluation sampling only); step 100 only; OPSD and soft-KL
+use different learning rates (repo 5e-6 vs 2e-6) and different objectives (clipped vs true KL), so OPSD vs
+soft-KL is a recipe comparison, not a loss-implementation comparison (the implementation equivalence is
+established by the gradient tests). Base numbers come from a separate eval run (different sampling seed).
+
+### Non-thinking runs (trained, not yet evaluated)
+
+Soft-KL with the paper's non-thinking student (teacher on the thinking template) learns a format artifact: it
+starts answers with a stray `</think>` — 0% → 28.6% of rollouts by steps 75–99 at 1024, 0% → 55.4% at 4096;
+OPSD 0% (its clip caps the large first-token divergence). Expected cause: the student/teacher template mismatch in
+the paper's default recipe; true KL copies it. Check answer extraction for these runs when evaluating them.
