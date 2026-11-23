@@ -179,3 +179,70 @@ Soft-KL with the paper's non-thinking student (teacher on the thinking template)
 starts answers with a stray `</think>` — 0% → 28.6% of rollouts by steps 75–99 at 1024, 0% → 55.4% at 4096;
 OPSD 0% (its clip caps the large first-token divergence). Expected cause: the student/teacher template mismatch in
 the paper's default recipe; true KL copies it. Check answer extraction for these runs when evaluating them.
+
+---
+
+## 5. Paper-recipe experiment: non-thinking student, thinking-mode eval (in progress)
+
+From 2026-11-22 the project follows the OPSD paper's headline protocol: **train with a non-thinking student,
+evaluate in thinking mode**. (Thinking-student training, §4, lowered accuracy for every recipe and was dropped.)
+
+### Setup vs the paper (`run_opsd_1b.sh`)
+
+| Setting | Paper | OPSD baseline (ours) | Soft-KL runs (ours) |
+|---|---|---|---|
+| Student / teacher template | non-thinking / thinking | same | same |
+| Loss | explicit forward KL, per-entry clip 0.05 | same | **soft-KL: exact forward KL, no clip, fp32 CEs** (the variable under test) |
+| LR | 5e-6 | 5e-6 | **5e-6 (matched, drop-in comparison)** |
+| LoRA, τ, top-p / top-k, fixed teacher, steps | r64/α128, 1.1, 0.95 / 20, yes, 100 | same | same |
+| Completion cap | 1024 | 1024 | 1024 and 4096 |
+| Effective batch | 32 (4 GPUs × 4 × 2) | 32 (1 GPU × 4 × 8) | 32 (1 GPU × 4 × 8; 4096: 2-GPU DDP × 4 × 4) |
+| Eval | thinking, Avg@12, 38,912 tok, AIME24/25 + HMMT25 | same (90 problems, one vLLM call, LoRA unmerged) | same |
+
+Differences from the paper: (1) **packed forward** — the repo's right-padded prompts make RoPE positions jump over
+the padding (teacher gaps ~1000 positions) and predict the first completion token of shorter prompts from a PAD
+position; `--packed_attention` (flash-attn varlen, default on) fixes both; (2) constant
+LR instead of linear decay over ~28k steps (99.6% of peak at step 100 — effectively identical); (3) one GPU with
+8× accumulation instead of 4 GPUs with 2× (same effective batch, different rollout sampling).
+
+**Why lr 5e-6 for soft-KL:** a matched learning rate makes OPSD vs soft-KL a clean drop-in comparison (only the
+loss differs) and avoids test-set tuning. An earlier soft-KL choice of 2e-6 had been picked on AIME24 (a test
+benchmark) and under the buggy padded forward; those 2e-6 non-thinking runs were deleted and their evals stopped.
+
+**Rollout lengths (non-thinking, per sample):** median ~1.07k tokens; >1024: ~50%; >2048: ~18%; hit 4096: ~5%.
+So **1024 truncates about half of the training answers; 4096 is effectively uncapped.** (2048 was dropped.)
+
+### Training (100 steps each, all finished)
+
+| Run | true KL first 10 → last 10 | grad norm first 10 → last 10 | stray `</think>` in rollouts, steps 0–24 / 25–49 / 50–74 / 75–99 |
+|---|---|---|---|
+| OPSD 1024 | — (clipped loss 0.004 → −0.016) | 0.036 → 0.017 | 0% / 0% / 0% / 0% |
+| soft-KL 1024, lr 5e-6 | 0.160 → 0.083 | 0.253 → 0.100 | 0% / **82%** / **94%** / 75% |
+| soft-KL 4096, lr 5e-6 | 0.133 → 0.067 | 0.392 → 0.112 | 1% / **89%** / **92%** / 79% |
+
+### The template artifact (diagnosed)
+
+At the first completion position the two roles see different templates and make opposite predictions
+(base Qwen3-1.7B, 4 training problems — identical for all four):
+
+| | prompt ends with | first-token prediction |
+|---|---|---|
+| student (non-thinking template) | `assistant\n<think>\n\n</think>\n\n` | `We` = 1.00 |
+| teacher (thinking template) | `assistant\n` | **`<think>` = 1.00** |
+
+So every rollout's first token carries a forward KL of roughly −log p_student(`<think>`) ≈ 15–20 nats (a typical
+token: ~0.1). The true KL (soft-KL) follows this huge per-sequence gradient and the student learns to open its
+answer with a stray `</think>`; a higher LR learns it faster (2e-6: 29–55% late in training; 5e-6: 75–94% from
+step 25). **OPSD's per-entry clip caps exactly this entry**, hence 0%. This is a property of the paper's default
+recipe (student/teacher template mismatch), not of our implementation, but it confounds OPSD vs soft-KL.
+
+Possible fixes, not yet applied: exclude the first completion token from the loss in both methods (keeps teacher
+thinking, which the MIT re-analysis found drives OPSD's gains), or match templates (README's non-thinking
+variant). **Decision (2026-11-22): evaluate the exact paper recipe first**, then decide on the fix.
+
+### Evaluation — status
+
+Running since 2026-11-22 ~17:10: OPSD 1024 (GPU 0), soft-KL 1024 (GPU 2), soft-KL 4096 (GPU 3), step 100,
+thinking mode, 90 problems × 12 samples. Results and paired CIs (vs base, between recipes) will be added here,
+plus a check of whether the stray-`</think>` habit makes the soft-KL models close their thinking early at
+inference.
