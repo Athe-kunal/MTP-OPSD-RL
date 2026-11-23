@@ -240,9 +240,60 @@ Possible fixes, not yet applied: exclude the first completion token from the los
 thinking, which the MIT re-analysis found drives OPSD's gains), or match templates (README's non-thinking
 variant). **Decision (2026-11-22): evaluate the exact paper recipe first**, then decide on the fix.
 
-### Evaluation — status
+### Evaluation results (step 100, thinking mode, 90 problems, Avg@12)
 
-Running since 2026-11-22 ~17:10: OPSD 1024 (GPU 0), soft-KL 1024 (GPU 2), soft-KL 4096 (GPU 3), step 100,
-thinking mode, 90 problems × 12 samples. Results and paired CIs (vs base, between recipes) will be added here,
-plus a check of whether the stray-`</think>` habit makes the soft-KL models close their thinking early at
-inference.
+Evals ran 2026-11-22 17:10 → 2026-11-23 04:11 (GPUs 0, 2, 3). Raw: `outputs/think_sweep/eval_combined/`,
+analysis: `analysis_paper_recipe.md`.
+
+| Model | AIME24 | AIME25 | HMMT25 | **all 90** | mean tokens | truncated at 38.9k |
+|---|---|---|---|---|---|---|
+| base | 49.2 (77/73) | 34.2 (63/47) | 23.6 (57/27) | **35.6** (66/49) | 18.5k | 1.1% |
+| **OPSD 1024 (paper recipe)** | **55.3** (80/73) | **41.9** (70/57) | **27.8** (50/30) | **41.7** (67/53) | 21.5k | 2.1% |
+| soft-KL 1024, lr 5e-6 | 48.9 (77/67) | 34.4 (57/40) | 24.7 (47/30) | **36.0** (60/46) | 17.6k | 0.4% |
+| soft-KL 4096, lr 5e-6 | 47.8 (77/73) | 34.2 (63/43) | 22.8 (50/23) | **34.9** (63/47) | 16.1k | 0.3% |
+| *paper, OPSD 1.7B (best checkpoint)* | *57.2* | *43.9* | *29.2* | *43.4* (base 37.1) | | |
+
+(cells: Avg@12, with pass@12 / maj@12)
+
+| Comparison (all 90, paired, 95% bootstrap CI) | diff | 95% CI | problems better / worse |
+|---|---|---|---|
+| **OPSD 1024 − base** | **+6.0 *** | [+2.6, +9.5] | 34 / 17 |
+| soft-KL 1024 − base | +0.4 | [−2.6, +3.3] | 19 / 22 |
+| soft-KL 4096 − base | −0.7 | [−3.8, +2.2] | 23 / 19 |
+| **soft-KL 1024 − OPSD 1024** | **−5.6 *** | [−9.2, −2.4] | 17 / 30 |
+| **soft-KL 4096 − OPSD 1024** | **−6.8 *** | [−10.4, −3.4] | 13 / 36 |
+| soft-KL 4096 − soft-KL 1024 | −1.1 | [−3.8, +1.6] | 21 / 24 |
+
+`*` = CI excludes 0 (eval sampling only; one training run per recipe).
+
+**Output shape at inference** (thinking mode):
+
+| Model | mean thinking tokens | thinking < 500 tok | multiple `</think>` | answer after `</think>` | deliberation words / 1k tok |
+|---|---|---|---|---|---|
+| base | 17.5k | 0% | 0% | 1.0k | 15.6 |
+| OPSD 1024 | 20.1k | 0% | 0% | 1.3k | 16.9 |
+| soft-KL 1024 | 16.6k | 0% | 0% | 1.0k | 17.1 |
+| soft-KL 4096 | 15.1k | 0% | 0% | 1.0k | 15.7 |
+
+### Reading
+
+- **OPSD reproduces.** With the paper's recipe (plus the padding fix) OPSD improves the thinking-mode average by
+  **+6.0 points** (35.6 → 41.7, significant), matching the paper's +6.3 (37.1 → 43.4) from a single step-100
+  checkpoint rather than the best of several.
+- **Soft-KL under the identical recipe gives no gain** (+0.4 / −0.7 vs base, not significant) and is
+  **significantly below OPSD** (−5.6 at 1024, −6.8 at 4096). Training on complete answers (4096) does not help.
+- **The stray-`</think>` habit does not transfer to thinking-mode inference** (no early closure, no extra
+  `</think>`), so the accuracy gap is not an output-format failure at test time. Soft-KL models think somewhat
+  less than base (−5% / −14%); OPSD thinks more (+15%).
+- **Interpretation (hypothesis, untested).** The two runs differ only in the loss, and the losses differ in two
+  ways: (a) OPSD's per-entry clip caps the template-mismatch first-token KL (~15–20 nats per sequence), which
+  soft-KL instead spends its updates on — the student learns the artifact by step 25; (b) more generally the
+  clip removes the "pull toward high-confidence teacher entries" and keeps the "push down over-predicted
+  tokens" part of the gradient. Either could be why the clipped objective helps and the true KL does not. The
+  first-token-mask runs (both losses, everything else equal) separate (a) from (b).
+
+### Next
+
+- Mask the first completion token from the loss in both OPSD and soft-KL (1024; soft-KL also 4096) and re-run —
+  tests hypothesis (a).
+- If soft-KL still lags, test (b) with soft-KL + per-token clip, and/or an explicit-KL run without the clip.
