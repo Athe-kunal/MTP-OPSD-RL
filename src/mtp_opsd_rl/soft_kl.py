@@ -34,6 +34,23 @@ def ce_sum(W, h, labels, chunk=1024):
     return total
 
 
+def _ce_chunk_vec(h, W, labels):
+    logits = (h @ W.T).to(_acc_dtype(h))
+    return F.cross_entropy(logits, labels, ignore_index=-100, reduction="none")
+
+
+def ce_per_token(W, h, labels, chunk=1024):
+    """Per-position CE [N] (0 where labels == -100). Same chunking/checkpointing as ce_sum."""
+    out = []
+    for s in range(0, h.shape[0], chunk):
+        hc, yc = h[s:s + chunk], labels[s:s + chunk]
+        if (yc != -100).any():
+            out.append(checkpoint(_ce_chunk_vec, hc, W, yc, use_reentrant=False))
+        else:
+            out.append(h.new_zeros(hc.shape[0], dtype=_acc_dtype(h)))
+    return torch.cat(out)
+
+
 @torch.no_grad()
 def per_token_forward_kl(W, h_s, h_t, chunk=1024):
     """KL(q_i || p_i) VALUE per position, [N]. No grad, chunked: peak memory is one chunk of logits."""
@@ -45,7 +62,8 @@ def per_token_forward_kl(W, h_s, h_t, chunk=1024):
     return torch.cat(out)
 
 
-def soft_kl_loss(W, h_s, h_t, labels, token_clip=None, compute_kl=False, stats=None, fp32=False, tau=1.0):
+def soft_kl_loss(W, h_s, h_t, labels, token_clip=None, compute_kl=False, stats=None, fp32=False, tau=1.0,
+                 proxy_clip_frac=None):
     """Loss whose gradient w.r.t. h_s equals that of
         sum_i KL(q_i || p_i) / num_valid                          (token_clip=None)
         sum_i clamp(KL(q_i || p_i), max=token_clip) / num_valid   (per-TOKEN clip)
@@ -61,6 +79,10 @@ def soft_kl_loss(W, h_s, h_t, labels, token_clip=None, compute_kl=False, stats=N
     fp32:   run the CE matmuls in fp32. Each CE gradient is dominated by the large -W[x] term,
             and the KL gradient is their small difference; in bf16 that subtraction loses
             precision (catastrophic cancellation). Costs one fp32 copy of W (V*d*4 bytes).
+    proxy_clip_frac: KL-FREE per-token clip. Drop (zero gradient) the given fraction of valid tokens with
+            the largest |CE_T - CE_S| = |log p(x) - log q(x)| -- the teacher/student disagreement on the
+            sampled token, which ranks tokens almost like the per-token KL (Spearman 0.98, report §6).
+            Uses only the per-token CEs the loss computes anyway: no extra vocabulary pass, no KL.
 
     The returned VALUE is CE_student + CE_teacher (not the KL); only its gradient is meaningful.
     """
@@ -85,6 +107,25 @@ def soft_kl_loss(W, h_s, h_t, labels, token_clip=None, compute_kl=False, stats=N
     # Straight-through routing: forward value is exactly h_t,
     # but backward sends  -(grad w.r.t. h_t_aug)  into h_s.
     h_t_aug = h_t + (h_s.detach() - h_s)
+
+    if proxy_clip_frac is not None:
+        ce_s = ce_per_token(W, h_s, labels)                      # -log p(x)   (with grad)
+        ce_t = ce_per_token(W, h_t_aug, labels)                  # -log q(x)   (value from h_t)
+        dis = (ce_t - ce_s).detach().abs()                       # |log p(x) - log q(x)|
+        keep = valid.clone()
+        k = int(round(proxy_clip_frac * int(valid.sum())))
+        n = int(valid.sum())
+        if k >= n:
+            keep &= False
+        elif k > 0:
+            thr = dis[valid].kthvalue(n - k).values              # the k largest valid tokens are > thr
+            keep &= dis <= thr
+        if stats is not None:
+            stats["proxy_clip_frac"] = ((valid & ~keep).sum() / n_valid).item()
+            stats["abs_logratio_mean"] = (dis[valid].mean()).item()
+            stats["ce_s_mean"] = (ce_s.detach()[valid].mean()).item()
+            stats["ce_t_mean"] = (ce_t.detach()[valid].mean()).item()
+        return ((ce_s + ce_t) * keep).sum() / n_valid           # dropped tokens: zero grad, stay in denominator
 
     # grad wrt h_s:  W^T(p - e_x)  +  (-1) * W^T(q - e_x)  =  W^T(p - q)
     return (ce_sum(W, h_s, labels) + ce_sum(W, h_t_aug, labels)) / n_valid

@@ -297,3 +297,44 @@ analysis: `analysis_paper_recipe.md`.
 - Mask the first completion token from the loss in both OPSD and soft-KL (1024; soft-KL also 4096) and re-run —
   tests hypothesis (a).
 - If soft-KL still lags, test (b) with soft-KL + per-token clip, and/or an explicit-KL run without the clip.
+
+---
+
+## 6. A free proxy for per-token KL (what to clip without computing the KL)
+
+**Question.** Can a quantity the soft-KL loss already computes per token stand in for the per-token forward KL
+when deciding which tokens to clip? (Computing the KL itself is chunked and never materializes the vocabulary,
+but costs two extra `h @ Wᵀ` matmuls per chunk; a proxy from the two CEs would be free.)
+
+**Setup.** 64 training problems, fresh non-thinking rollouts at natural length (paper recipe; median 965 tokens,
+79,832 completion tokens), base Qwen3-1.7B = student and teacher at step 0. Each row run alone (exact positions).
+Ground truth: per-token forward KL(q‖p), full vocabulary, fp32, τ = 1.1. Scripts:
+`src/mtp_opsd_rl/scripts/gen_once.py --natural`, `src/mtp_opsd_rl/scripts/kl_proxy_study.py`;
+results `outputs/kl_proxy/study.json`.
+
+**KL distribution.** Median 3.1e-4, q76 0.031, q90 0.19, q99 2.0. **The 64 first completion tokens (0.08% of
+tokens) hold 23.6% of all KL, mean 40.5 nats each** — the student/teacher template mismatch of §5 measured
+directly.
+
+**How well each proxy finds the high-KL tokens** (all tokens; excluding the first token gives the same picture):
+
+| Proxy | free? | Spearman vs KL | AUROC top 10% | precision top 10% | KL mass caught, top 10% | KL mass caught, top 24% |
+|---|---|---|---|---|---|---|
+| **\|log p(x) − log q(x)\| = \|CE_T − CE_S\|** | ✅ | **0.979** | **0.964** | **0.68** | **0.91** | **0.98** |
+| CE_T = −log q(x) (teacher surprise) | ✅ | 0.962 | 0.929 | 0.49 | 0.77 | 0.96 |
+| CE_S = −log p(x) (student surprise / perplexity) | ✅ | 0.875 | 0.876 | 0.38 | 0.24 | 0.50 |
+| log p(x) − log q(x) (signed) | ✅ | 0.611 | 0.801 | 0.65 | 0.89 | 0.91 |
+| student entropy | ❌ (full vocab) | 0.900 | 0.882 | 0.41 | 0.26 | 0.50 |
+| teacher entropy | ❌ | 0.962 | 0.915 | 0.47 | 0.35 | 0.63 |
+| reverse KL | ❌ | 0.991 | 0.992 | 0.87 | 0.98 | 1.00 |
+
+"KL mass caught" = KL of the tokens the proxy selects ÷ KL of the true top-k% tokens (same number selected).
+
+**Findings.**
+- **Student perplexity is a weak proxy.** It correlates with KL (0.88) but its top 10% catch only 24% of the KL
+  mass: many high-perplexity tokens are places where student *and* teacher are uncertain (low disagreement).
+  KL measures disagreement, not uncertainty.
+- **The disagreement on the sampled token, |CE_T − CE_S|, is nearly as good as the KL itself** (Spearman 0.98,
+  91–98% of the KL mass), and it is free in soft-KL: both per-token CEs are already computed. It also flags the
+  template-artifact first token (huge CE_T).
+- Caveat: measured at step 0 on 64 problems; should be re-checked on a trained checkpoint.

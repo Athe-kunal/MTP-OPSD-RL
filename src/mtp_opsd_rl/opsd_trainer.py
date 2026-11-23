@@ -163,6 +163,8 @@ class OPSDTrainer(SFTTrainer):
         soft_kl_log_kl: bool = False,
         soft_kl_fp32: bool = False,
         packed_attention: bool = True,
+        soft_kl_proxy_clip_frac: float | None = None,
+        mask_first_completion_token: bool = False,
     ):
         self.model_name_or_path = model if isinstance(model, str) else model.config._name_or_path
         self.model_revision = getattr(args, "student_model_revision", None)
@@ -219,6 +221,10 @@ class OPSDTrainer(SFTTrainer):
         # Padding-free forwards (flash-attn varlen / cu_seqlens): correct per-row positions,
         # first completion token predicted from the last REAL prompt token (see packing.py)
         self.packed_attention = packed_attention
+        # KL-free per-token clip on |CE_T - CE_S| (soft-KL only) and removal of the first completion token
+        # (where the student/teacher template mismatch concentrates ~24% of all KL, report §5-6)
+        self.soft_kl_proxy_clip_frac = soft_kl_proxy_clip_frac
+        self.mask_first_completion_token = mask_first_completion_token
         if packed_attention and getattr(self.model.config, "_attn_implementation", None) != "flash_attention_2":
             warnings.warn("packed_attention needs attn_implementation=flash_attention_2; falling back to the padded "
                           "forward (RoPE positions jump over prompt padding).")
@@ -682,7 +688,7 @@ class OPSDTrainer(SFTTrainer):
         student_prompt_len = inputs["student_prompt_length"]
         teacher_prompt_len = inputs["teacher_prompt_length"]
         sampled_token_ids = inputs["student_input_ids"][:, student_prompt_len:]
-        shifted_labels = inputs["labels"][:, student_prompt_len:]
+        shifted_labels = self._maybe_mask_first(inputs["labels"][:, student_prompt_len:])
 
         # === STUDENT FORWARD - Extract log-probs immediately ===
         # Extract only what we need and convert to log-probs immediately
@@ -797,6 +803,16 @@ class OPSDTrainer(SFTTrainer):
         else:
             return loss
 
+    def _maybe_mask_first(self, labels):
+        """If enabled, set the first valid completion label of every row to -100 (excluded from the loss)."""
+        if not getattr(self, "mask_first_completion_token", False):
+            return labels
+        labels = labels.clone()
+        valid = labels != -100
+        rows = valid.any(1).nonzero(as_tuple=True)[0]
+        labels[rows, valid[rows].float().argmax(1)] = -100
+        return labels
+
     def _completion_forward(self, model, input_ids, attention_mask, start, want, causal_lm=None):
         """Per-completion-slot model outputs [B, L-start, X] for slots t in [start, L).
 
@@ -832,7 +848,7 @@ class OPSDTrainer(SFTTrainer):
         """
         sp = inputs["student_prompt_length"]
         tp = inputs["teacher_prompt_length"]
-        labels = inputs["labels"][:, sp:]                                   # [B, C]
+        labels = self._maybe_mask_first(inputs["labels"][:, sp:])          # [B, C]
 
         causal_lm = self.accelerator.unwrap_model(model).get_base_model()  # Qwen3ForCausalLM
         W = causal_lm.lm_head.weight.detach()                               # frozen head [V, d]
@@ -869,6 +885,7 @@ class OPSDTrainer(SFTTrainer):
             stats=stats,
             fp32=getattr(self, "soft_kl_fp32", False),
             tau=self.temperature,
+            proxy_clip_frac=getattr(self, "soft_kl_proxy_clip_frac", None),
         )
         for k, v in stats.items():
             self._metrics["train"][f"soft_kl/{k}"].append(v)

@@ -124,6 +124,15 @@ class CustomScriptArguments(ScriptArguments):
                           "(no RoPE gap from prompt padding) and the first completion token is predicted from the last real "
                           "prompt token. Requires flash_attention_2."},
     )
+    soft_kl_proxy_clip_frac: float = field(
+        default=0.0,
+        metadata={"help": "soft_kl only, KL-free: drop this fraction of tokens with the largest |CE_T - CE_S| "
+                          "(teacher/student disagreement on the sampled token). 0 = off."},
+    )
+    mask_first_completion_token: bool = field(
+        default=False,
+        metadata={"help": "Exclude the first completion token of every row from the loss (both losses)."},
+    )
     teacher_thinking: bool = field(
         default=True,
         metadata={
@@ -317,6 +326,8 @@ if __name__ == "__main__":
         soft_kl_log_kl=script_args.soft_kl_log_kl,
         soft_kl_fp32=script_args.soft_kl_fp32,
         packed_attention=script_args.packed_attention,
+        soft_kl_proxy_clip_frac=script_args.soft_kl_proxy_clip_frac if script_args.soft_kl_proxy_clip_frac > 0 else None,
+        mask_first_completion_token=script_args.mask_first_completion_token,
     )
 
     if training_args.eval_strategy != "no":

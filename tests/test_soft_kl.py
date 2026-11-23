@@ -86,3 +86,54 @@ def test_per_token_clip_matches_clamped_per_token_kl():
     assert torch.allclose(g_soft, g_ref, atol=1e-10)
     assert abs(stats["kl_mean"] - (kl_tok[mask].sum() / mask.sum()).item()) < 1e-10
     assert 0.3 < stats["clip_frac"] < 0.7
+
+
+def test_ce_per_token_matches_ce_sum():
+    from mtp_opsd_rl.soft_kl import ce_per_token
+    W, h_s, _, labels = make(5)
+    v = ce_per_token(W, h_s, labels, chunk=7)
+    assert torch.allclose(v.sum(), ce_sum(W, h_s, labels, chunk=7))
+    assert torch.all(v[labels == -100] == 0)
+
+
+def test_proxy_clip_zero_equals_plain_soft_kl():
+    W, h_s, h_t, labels = make(6)
+    g0 = grad_hs(soft_kl_loss(W, h_s, h_t, labels), h_s)
+    g1 = grad_hs(soft_kl_loss(W, h_s, h_t, labels, proxy_clip_frac=0.0), h_s)
+    assert torch.allclose(g0, g1, atol=1e-12)
+
+
+def test_proxy_clip_gradient_is_kl_on_kept_tokens():
+    """Gradient == forward-KL gradient summed over tokens NOT in the top-frac |log p(x) - log q(x)|, / n_valid."""
+    W, h_s, h_t, labels = make(7)
+    frac = 0.25
+    s = F.log_softmax(h_s @ W.T, -1)
+    t = F.log_softmax(h_t @ W.T, -1)
+    valid = labels != -100
+    lab = labels.clamp(min=0)
+    dis = (s.gather(-1, lab[:, None]) - t.gather(-1, lab[:, None]))[:, 0].abs().detach()
+    k = round(frac * int(valid.sum()))
+    drop_idx = dis.masked_fill(~valid, -1).topk(k).indices
+    keep = valid.clone(); keep[drop_idx] = False
+    kl_tok = (t.exp() * (t - s)).sum(-1)
+    ref = kl_tok[keep].sum() / valid.sum()
+    stats = {}
+    g_ref = grad_hs(ref, h_s)
+    g_new = grad_hs(soft_kl_loss(W, h_s, h_t, labels, proxy_clip_frac=frac, stats=stats), h_s)
+    assert torch.allclose(g_new, g_ref, atol=1e-10)
+    assert abs(stats["proxy_clip_frac"] - k / int(valid.sum())) < 1e-6   # stat computed in float32
+    assert torch.all(g_new[~keep] == 0)          # dropped and ignored tokens get no gradient
+
+
+def test_mask_first_completion_token():
+    import sys, pathlib, types
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src" / "mtp_opsd_rl"))
+    src = (pathlib.Path(__file__).resolve().parents[1] / "src/mtp_opsd_rl/opsd_trainer.py").read_text()
+    body = src[src.index("    def _maybe_mask_first"):src.index("    def _completion_forward")]
+    ns = {"torch": torch}
+    exec("class _T:\n" + body, ns)
+    stub = ns["_T"](); stub.mask_first_completion_token = True
+    labels = torch.tensor([[-100, 5, 6, 7], [-100, -100, 8, 9], [-100, -100, -100, -100], [1, 2, -100, -100]])
+    out = stub._maybe_mask_first(labels)
+    assert out.tolist() == [[-100, -100, 6, 7], [-100, -100, -100, 9], [-100, -100, -100, -100], [-100, 2, -100, -100]]
+    assert labels[0, 1] == 5                        # input not modified in place
