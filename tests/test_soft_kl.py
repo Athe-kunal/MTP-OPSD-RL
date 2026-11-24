@@ -174,3 +174,38 @@ def test_dir_down_keeps_only_teacher_disliked_tokens():
                                  seq_ids=torch.zeros(N, dtype=torch.long)), h_s)
     assert torch.allclose(g_new, g_ref, atol=1e-10)
     assert torch.all(g_new[valid & ~keep] == 0)
+
+
+def _clipped_ref(h_s, h_t, W, labels, c):
+    s = F.log_softmax(h_s @ W.T, -1); t = F.log_softmax(h_t @ W.T, -1)
+    jsd = F.kl_div(s, t, reduction="none", log_target=True).clamp(max=c)
+    mask = labels != -100
+    return jsd[mask].sum() / mask.sum()
+
+
+def test_set_clip_with_full_candidate_set_equals_opsd_clip():
+    W, h_s, h_t, labels = make(10)
+    h_s2 = (h_s * 2).detach().requires_grad_(); h_t2 = h_t * 2           # sharper -> the clip binds often
+    c = 0.05
+    g_ref = grad_hs(_clipped_ref(h_s2, h_t2, W, labels, c), h_s2)
+    stats = {}
+    g_new = grad_hs(soft_kl_loss(W, h_s2, h_t2, labels, set_clip_k=V, set_clip=c, stats=stats), h_s2)
+    assert stats["setclip_bind_frac"] > 0.3
+    assert torch.allclose(g_new, g_ref, atol=1e-9)
+
+
+def test_set_clip_small_set_matches_restricted_formula_and_extra_ids():
+    W, h_s, h_t, labels = make(11)
+    h_s2 = (h_s * 2).detach().requires_grad_(); h_t2 = h_t * 2
+    c, k, extra = 0.05, 3, [7, 42]
+    lp = F.log_softmax(h_s2 @ W.T, -1).detach(); lq = F.log_softmax(h_t2 @ W.T, -1)
+    p, q = lp.exp(), lq.exp()
+    K = torch.zeros_like(p, dtype=torch.bool)
+    K.scatter_(-1, lp.topk(k, -1).indices, True); K[:, extra] = True
+    K.scatter_(-1, labels.clamp(min=0)[:, None], True)
+    C = (q * (lq - lp) > c) & K
+    g_logit = (p - q) + q * C - (q * C).sum(-1, keepdim=True) * p          # d loss_i / d z_i
+    valid = (labels != -100)[:, None]
+    g_ref = (g_logit * valid) @ W / valid.sum()
+    g_new = grad_hs(soft_kl_loss(W, h_s2, h_t2, labels, set_clip_k=k, set_clip=c, set_clip_extra_ids=extra), h_s2)
+    assert torch.allclose(g_new, g_ref, atol=1e-9)

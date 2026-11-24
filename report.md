@@ -34,6 +34,8 @@ loss adds on top of the model weights. Scripts: `src/mtp_opsd_rl/scripts/gen_onc
 - Cross-check: end-to-end training at 1024 measured 13.6–14.1 GB (explicit) and 2.35 GB (soft-KL) for
   the loss, matching the isolated benchmark.
 
+![Loss memory vs completion length](figures/fig1_loss_memory.png)
+
 ## 2. End-to-end: what fits on an 80 GB GPU
 
 In a real OPSD run, vLLM (colocated, 60% of the GPU) + model already hold ≈ 50.5 GB before the loss.
@@ -486,6 +488,8 @@ steps; DDP on 2 GPUs, effective batch 32). Run: `opsd_nothink_len1024_noclip`. T
 | **OPSD clip off − OPSD** | **−7.6 *** | [−11.3, −4.1] | 11 / 37 |
 | OPSD clip off − soft-KL | −1.9 | [−4.3, +0.4] | 13 / 27 |
 
+![Avg@12 difference vs base, all paper-recipe runs](figures/fig2_eval_vs_base.png)
+
 **Conclusion.** With the clip off, OPSD's own loss falls to base level (34.1), alongside soft-KL (36.0;
 the two are not significantly different). So soft-KL is not broken: it behaves like the objective it
 reproduces. **The +6 of OPSD comes entirely from the per-vocabulary-entry clip**, not from on-policy
@@ -493,3 +497,98 @@ self-distillation with forward KL as such. Any memory-light method has to reprod
 route: the clipped gradient is `(p − q) + (q_C − Q_C·p)` (C = clipped entries), which is soft-KL plus a
 Q_C-weighted student CE plus a term on only the |C| clipped lm_head rows. Finding C needs one extra no-grad,
 chunked full-vocabulary pass (extra compute, no extra memory held for backward).
+
+### 6.5 Screening proxies for the clipped KL (offline, no training)
+
+**Question.** Which cheap loss best imitates OPSD's per-entry clipped KL gradient? Tested offline on the 64 saved
+step-0 rollouts (completions cut to 1024 tokens as in training, τ = 1.1, clip c = 0.05). The true clipped gradient
+is computed here for analysis only. Metric: cosine between each candidate's summed gradient and the true one,
+measured on the o_proj + v_proj weights of all layers (176M parameters), i.e. the direction an optimizer step would
+take. The first completion token (template artifact, §5) is masked. Script:
+`src/mtp_opsd_rl/scripts/clip_proxy_screen.py`; results `outputs/kl_proxy/clip_proxy_screen{,_maskfirst}.json`.
+
+**What the clip does, measured.**
+- It binds on **28% of tokens** (every first token), usually on **1–2 entries** (mean 1.7); those entries hold
+  **40% of the teacher's mass** on that token. 95% of the clipped gradient's norm comes from these tokens.
+- It removes 96% of the loss (mean KL 0.19 → clipped loss 0.0075) and makes the summed gradient 5.7× smaller.
+- On the tokens where it binds, it mostly **reverses** soft-KL's direction (per-token cosine: median −0.65,
+  negative on 69% of these tokens, below −0.9 on 34%):
+  soft-KL pulls hard toward the teacher's strongly preferred entry, while the clipped gradient zeroes that pull
+  and pushes that entry *down* through normalization (`Q_A·p_v`), shifting mass to the teacher's other choices.
+
+![Per-token cosine between soft-KL and the clipped gradient](figures/fig3_token_direction.png)
+
+**Candidates.**
+- *KL-free, token level* (grey): geometric-mixture teacher `h_s + λ(h_t − h_s)`, the same with a per-token λ from
+  `d = |log p(x) − log q(x)|`, smooth per-token weights `1/(1 + d/κ)`, the two trained rules (d > 0.3 drop,
+  direction-aware), and a sampled-token importance-weighted estimate of the clip correction.
+- *Exact clip on a small candidate set K*: the clipped gradient is `(p − q) + (q_C − Q_C·p)`. For any token v,
+  `p_v` and `q_v` need only lm_head row v plus each model's log-normaliser, and the CE pair already gives the
+  normaliser (`logsumexp = CE(x) + z_x`). So the exact per-entry clip restricted to |K| entries costs |K| lm_head
+  rows per token and keeps soft-KL's memory profile. K = student top-k (vLLM can return it with the sampled tokens via
+  `logprobs=k`, no extra pass) or teacher top-k (needs the teacher's logits, one no-grad chunked pass, no KL).
+
+![Screening: cosine with OPSD's clipped gradient](figures/fig4_proxy_screen.png)
+
+**Result.**
+- Every KL-free token-level proxy plateaus at cosine 0.79–0.89 (soft-KL itself: 0.82). The rule that scored best
+  here (d > 0.3, 0.88) was already trained and gave no gain, so this range is not good enough. Per token they are
+  structurally unable to help: scaling or tempering keeps soft-KL's pull-up direction, which is exactly what the
+  clip reverses (per-token cosine on binding tokens stays at −0.4 to −0.47 for all of them).
+- **Exact clip on the student's top-20: 0.990; teacher top-5: 0.997** (teacher top-20: 1.000). The clipped
+  entries lie in the student's top-20 for 98% of the clipped mass and in the teacher's top-20 for 100%.
+- Without masking the first token, student top-20 drops to 0.72: on that token the teacher's `<think>` is
+  outside the student's top-20, so the large soft-KL pull is left uncorrected. Teacher top-k is unaffected
+  (1.000).
+
+**Next.** Train "soft-KL + exact clip on student top-20" (first token masked) under the paper recipe and compare it
+with OPSD (41.7). If it matches, OPSD's gain is reproduced at soft-KL memory with no full-vocabulary pass.
+
+### 6.6 The first completion token, and the exact candidate-set clip in training
+
+**What happens at the first token (paper recipe).** The student prompt (non-thinking template) ends with
+`assistant\n<think>\n\n</think>\n\n`, so the student's next token is the answer itself (e.g. "We", p ≈ 1). The
+teacher prompt (thinking template) ends with `assistant\n`, so the teacher's next token is `<think>`
+(q = 0.9997 on all 64 screening rollouts). Both score the same student-sampled token, so at this one position the
+teacher wants to open a thinking block the student's prompt has already closed: |log p(x) − log q(x)| ≈ 31 nats,
+≈ 40 nats of KL, 24% of all KL from 64 of 51k tokens. It is a template artifact, not a reasoning signal.
+
+| | first-token gradient size (median, logit space) |
+|---|---|
+| soft-KL (unclipped) `p − q` | **1.41** (≈ 18× the mean of ordinary tokens, 0.08): "move all mass from 'We' to `<think>`" (where earlier soft-KL runs learned a stray `</think>`) |
+| OPSD clip | **0.00026**: the `<think>` entry (≈ 1 × 31 nats ≫ 0.05) is clipped, Q_C = 0.9997, so `Q_A·p − q_A` ≈ 0 |
+| student top-20 clip | = soft-KL's 1.41: the student gives `<think>` ≈ 0, so it is not a candidate and its pull stays |
+| A: student top-20, first token masked | 0 |
+| B: student top-20 + `<think>` always a candidate | OPSD's exact ≈ 0.0003 |
+
+So OPSD learns nothing from the first token; its clip quietly removes the artifact. A and B differ by ~3e-4 on
+64 tokens; B needs no position special case.
+
+**Implementation** (`soft_kl.py: set_clip_correction`, flags `--soft_kl_set_clip_k 20 --soft_kl_set_clip 0.05
+--soft_kl_set_clip_extra '<think>'`, launcher env `SETCLIP_K / SETCLIP_C / SETCLIP_EXTRA`):
+- candidates per token: student top-k (one no-grad chunked `h_s·Wᵀ` pass for the indices), the sampled token, the
+  extra ids, optionally the teacher top-k (`set_clip_teacher_k`, one no-grad teacher pass);
+- `p_v, q_v` on candidates from the gathered lm_head rows and the log-normalisers `CE(x) + z_x`;
+- clipped set `C` = candidates with `q_v log(q_v/p_v) > 0.05`; added term `Σ_C q_v z_v − Q_C·(CE_s(x) + z_x)`,
+  whose gradient is `q_C − Q_C·p`. Total gradient: OPSD's `Q_A·p − q_A` whenever all clipped entries are candidates.
+- CPU tests (fp64): with the full vocabulary as the candidate set it equals OPSD's clamped loss gradient
+  (atol 1e-9); with a small set it equals the restricted formula. 19/19 tests pass.
+
+**Real-model check** (`tests/gpu_set_clip_check.py`): Qwen3-1.7B, 16 rollouts (1024 tokens), fp32, gradients of
+o_proj + v_proj weights, each sequence normalized by its own length (as in training), vs OPSD's explicit loss.
+
+| candidate set | cosine with OPSD's gradient (summed) | norm ratio | worst sequence |
+|---|---|---|---|
+| student top-20 | 0.566 | 2.20 | 0.45 |
+| **B: student top-20 + `<think>`** | **0.959** | 1.35 | 0.55 |
+| C: B + teacher top-5 | **0.9987** | 1.06 | 0.97 |
+
+B is clearly better than the token-level proxies, but not exact. The remaining error comes from a handful of
+tokens where the teacher's *top* choice is far down the student's ranking, e.g. teacher "Wait" (q = 0.65) at
+student rank 211, or "y" (q = 0.46) at rank 105. These are exactly the entries the clip acts on, so they carry large
+gradients. Adding the teacher's top-5 (C) covers them. (The §6.5 screen reported 0.990 for student top-20 because it
+summed tokens without per-sequence normalization, which down-weights short sequences such as the worst one here.)
+
+**Training B** (`softkl_nothink_lr5e-6_len1024_setclip20think`, paper recipe, DDP on GPUs 2-3): 29 s/step,
+~60 GB per GPU; the clip binds on 27.6% of tokens (screen: 28%), grad norm 0.12 at step 1 (plain soft-KL ≈ 0.36).
+Eval pending.

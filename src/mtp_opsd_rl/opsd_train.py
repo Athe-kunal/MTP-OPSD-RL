@@ -137,6 +137,16 @@ class CustomScriptArguments(ScriptArguments):
         default=0.0,
         metadata={"help": "Parameter of soft_kl_proxy_clip_mode: fraction (frac, frac_seq), k (mad_seq) or d threshold in nats (thr)."},
     )
+    soft_kl_set_clip_k: int = field(
+        default=0,
+        metadata={"help": "soft_kl only: apply OPSD's per-vocab-entry clip exactly on the student's top-k tokens "
+                          "(+ sampled token + --soft_kl_set_clip_extra). 0 = off."},
+    )
+    soft_kl_set_clip: float = field(default=0.05, metadata={"help": "Clip value for --soft_kl_set_clip_k (OPSD: 0.05)."})
+    soft_kl_set_clip_extra: str = field(
+        default="",
+        metadata={"help": "Comma-separated tokens always added to the clip candidate set, e.g. '<think>'."},
+    )
     mask_first_completion_token: bool = field(
         default=False,
         metadata={"help": "Exclude the first completion token of every row from the loss (both losses)."},
@@ -313,6 +323,15 @@ if __name__ == "__main__":
     dataset = load_dataset("siyanzhao/Openthoughts_math_30k_opsd")
     train_dataset = dataset["train"]
 
+    _extra_ids = []
+    for t in filter(None, (x.strip() for x in script_args.soft_kl_set_clip_extra.split(","))):
+        i = tokenizer.convert_tokens_to_ids(t)
+        if i is None or i == tokenizer.unk_token_id:
+            raise ValueError(f"--soft_kl_set_clip_extra: unknown token {t!r}")
+        _extra_ids.append(i)
+    if script_args.soft_kl_set_clip_k:
+        print(f"SET-CLIP: per-entry clip {script_args.soft_kl_set_clip} on student top-{script_args.soft_kl_set_clip_k}"
+              f" + sampled token + extra ids {_extra_ids}")
     trainer = OPSDTrainer(
         model=model_args.model_name_or_path,
         args=training_args,
@@ -338,6 +357,9 @@ if __name__ == "__main__":
         mask_first_completion_token=script_args.mask_first_completion_token,
         soft_kl_proxy_clip_mode=script_args.soft_kl_proxy_clip_mode or None,
         soft_kl_proxy_clip_param=script_args.soft_kl_proxy_clip_param,
+        soft_kl_set_clip_k=script_args.soft_kl_set_clip_k or None,
+        soft_kl_set_clip=script_args.soft_kl_set_clip,
+        soft_kl_set_clip_extra_ids=_extra_ids or None,
     )
 
     if training_args.eval_strategy != "no":

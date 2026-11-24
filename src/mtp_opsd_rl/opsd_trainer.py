@@ -167,6 +167,9 @@ class OPSDTrainer(SFTTrainer):
         soft_kl_proxy_clip_mode: str | None = None,
         soft_kl_proxy_clip_param: float | None = None,
         mask_first_completion_token: bool = False,
+        soft_kl_set_clip_k: int | None = None,
+        soft_kl_set_clip: float = 0.05,
+        soft_kl_set_clip_extra_ids: list | None = None,
     ):
         self.model_name_or_path = model if isinstance(model, str) else model.config._name_or_path
         self.model_revision = getattr(args, "student_model_revision", None)
@@ -229,6 +232,10 @@ class OPSDTrainer(SFTTrainer):
         self.soft_kl_proxy_clip_mode = soft_kl_proxy_clip_mode
         self.soft_kl_proxy_clip_param = soft_kl_proxy_clip_param
         self.mask_first_completion_token = mask_first_completion_token
+        # OPSD's per-entry clip, applied exactly on student top-k + extra ids (soft-KL only, report §6.5-6.6)
+        self.soft_kl_set_clip_k = soft_kl_set_clip_k
+        self.soft_kl_set_clip = soft_kl_set_clip
+        self.soft_kl_set_clip_extra_ids = soft_kl_set_clip_extra_ids
         if packed_attention and getattr(self.model.config, "_attn_implementation", None) != "flash_attention_2":
             warnings.warn("packed_attention needs attn_implementation=flash_attention_2; falling back to the padded "
                           "forward (RoPE positions jump over prompt padding).")
@@ -893,6 +900,9 @@ class OPSDTrainer(SFTTrainer):
             proxy_clip_mode=getattr(self, "soft_kl_proxy_clip_mode", None),
             proxy_clip_param=getattr(self, "soft_kl_proxy_clip_param", None),
             seq_ids=torch.arange(labels.shape[0], device=labels.device).repeat_interleave(labels.shape[1]),
+            set_clip_k=getattr(self, "soft_kl_set_clip_k", None),
+            set_clip=getattr(self, "soft_kl_set_clip", 0.05),
+            set_clip_extra_ids=getattr(self, "soft_kl_set_clip_extra_ids", None),
         )
         for k, v in stats.items():
             self._metrics["train"][f"soft_kl/{k}"].append(v)
