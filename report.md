@@ -465,3 +465,31 @@ three soft-KL variants under the paper recipe (plain, proxy clip, direction-awar
 (35.5–36.0) and ~6 points below OPSD. OPSD's asymmetry acts *within* each token's distribution (it keeps the
 "push down over-predicted entries" part on every token while still pulling toward the rest of the teacher);
 at the token level the same idea either removes too little (proxy clip) or becomes unstable (direction-aware).
+
+### 6.4 Control: OPSD explicit loss with the per-entry clip turned off
+
+Soft-KL reproduces the gradient of the *unclipped* forward KL, but until now it had only been compared with
+OPSD *with* its clip. This run is OPSD's own explicit full-vocabulary loss with `--jsd_token_clip 0` and
+everything else identical to `opsd_nothink_len1024` (non-thinking student, 1024 tokens, lr 5e-6, packed, 100
+steps; DDP on 2 GPUs, effective batch 32). Run: `opsd_nothink_len1024_noclip`. Train 42 min, ~62 GB/GPU.
+
+| Model (step 100, thinking eval, Avg@12) | AIME24 | AIME25 | HMMT25 | **All 90** | mean tokens |
+|---|---|---|---|---|---|
+| base | 49.2 | 34.2 | 23.6 | **35.6** | — |
+| OPSD (per-entry clip 0.05) | 55.3 | 41.9 | 27.8 | **41.7** | 21.5k |
+| soft-KL (= unclipped forward-KL gradient) | 48.9 | 34.4 | 24.7 | **36.0** | 17.6k |
+| **OPSD, clip off** | 46.9 | 32.5 | 22.8 | **34.1** | 16.4k |
+
+| Comparison (paired, 95% CI) | diff | 95% CI | better / worse |
+|---|---|---|---|
+| OPSD clip off − base | −1.6 | [−4.6, +1.4] | 20 / 27 |
+| **OPSD clip off − OPSD** | **−7.6 *** | [−11.3, −4.1] | 11 / 37 |
+| OPSD clip off − soft-KL | −1.9 | [−4.3, +0.4] | 13 / 27 |
+
+**Conclusion.** With the clip off, OPSD's own loss falls to base level (34.1), alongside soft-KL (36.0;
+the two are not significantly different). So soft-KL is not broken: it behaves like the objective it
+reproduces. **The +6 of OPSD comes entirely from the per-vocabulary-entry clip**, not from on-policy
+self-distillation with forward KL as such. Any memory-light method has to reproduce that clip. The exact
+route: the clipped gradient is `(p − q) + (q_C − Q_C·p)` (C = clipped entries), which is soft-KL plus a
+Q_C-weighted student CE plus a term on only the |C| clipped lm_head rows. Finding C needs one extra no-grad,
+chunked full-vocabulary pass (extra compute, no extra memory held for backward).
