@@ -159,3 +159,18 @@ def test_proxy_per_sequence_fraction():
     seq = torch.tensor([0] * 5 + [1] * 5)
     keep = proxy_keep_mask(dis, torch.ones(10, dtype=torch.bool), "frac_seq", 0.2, seq)
     assert keep.tolist() == [False, True, True, True, True, False, True, True, True, True]   # top-1 of EACH sequence
+
+
+def test_dir_down_keeps_only_teacher_disliked_tokens():
+    W, h_s, h_t, labels = make(9)
+    s = F.log_softmax(h_s @ W.T, -1); t = F.log_softmax(h_t @ W.T, -1)
+    valid = labels != -100; lab = labels.clamp(min=0)
+    signed = (s.gather(-1, lab[:, None]) - t.gather(-1, lab[:, None]))[:, 0].detach()   # log p(x) - log q(x)
+    keep = valid & (signed > 0)
+    assert 0 < keep.sum() < valid.sum()
+    ref = (t.exp() * (t - s)).sum(-1)[keep].sum() / valid.sum()
+    g_ref = grad_hs(ref, h_s)
+    g_new = grad_hs(soft_kl_loss(W, h_s, h_t, labels, proxy_clip_mode="dir_down", proxy_clip_param=0.0,
+                                 seq_ids=torch.zeros(N, dtype=torch.long)), h_s)
+    assert torch.allclose(g_new, g_ref, atol=1e-10)
+    assert torch.all(g_new[valid & ~keep] == 0)

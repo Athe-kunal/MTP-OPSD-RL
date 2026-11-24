@@ -131,7 +131,7 @@ class CustomScriptArguments(ScriptArguments):
     )
     soft_kl_proxy_clip_mode: str = field(
         default="",
-        metadata={"help": "soft_kl only, KL-free token selection on d=|CE_T - CE_S|: frac | frac_seq | mad_seq | thr ('' = off)."},
+        metadata={"help": "soft_kl only, KL-free token selection on d=|CE_T - CE_S|: frac | frac_seq | mad_seq | thr | dir_down ('' = off)."},
     )
     soft_kl_proxy_clip_param: float = field(
         default=0.0,

@@ -62,15 +62,20 @@ def per_token_forward_kl(W, h_s, h_t, chunk=1024):
     return torch.cat(out)
 
 
-def proxy_keep_mask(dis, valid, mode, param, seq_ids=None):
+def proxy_keep_mask(dis, valid, mode, param, seq_ids=None, signed=None):
     """Which tokens to KEEP given the disagreement dis = |log p(x) - log q(x)| (no KL involved).
 
     mode="frac"     : drop the top `param` fraction of valid tokens in the whole batch
     mode="frac_seq" : drop the top `param` fraction of valid tokens within each generation (seq_ids)
     mode="mad_seq"  : per generation, drop robust outliers: log d > median + param * 1.4826 * MAD (log d)
     mode="thr"      : drop tokens with d > param (nats)
+    mode="dir_down" : direction-aware; needs signed = log p(x) - log q(x). KEEP only tokens the teacher dislikes
+                      (signed > param, default 0): their KL gradient pushes the student's token down; tokens the
+                      teacher likes at least as much (the "pull-up" part) are dropped.
     """
     keep = valid.clone()
+    if mode == "dir_down":
+        return keep & (signed > (param or 0.0))
     if mode == "thr":
         return keep & (dis <= param)
     groups = [valid] if mode == "frac" else [valid & (seq_ids == r) for r in seq_ids[valid].unique()]
@@ -153,8 +158,9 @@ def soft_kl_loss(W, h_s, h_t, labels, token_clip=None, compute_kl=False, stats=N
     if proxy_clip_mode is not None:
         ce_s = ce_per_token(W, h_s, labels)                      # -log p(x)   (with grad)
         ce_t = ce_per_token(W, h_t_aug, labels)                  # -log q(x)   (value from h_t)
-        dis = (ce_t - ce_s).detach().abs()                       # |log p(x) - log q(x)|
-        keep = proxy_keep_mask(dis, valid, proxy_clip_mode, proxy_clip_param, seq_ids)
+        signed = (ce_t - ce_s).detach()                          # log p(x) - log q(x)
+        dis = signed.abs()                                       # |log p(x) - log q(x)|
+        keep = proxy_keep_mask(dis, valid, proxy_clip_mode, proxy_clip_param, seq_ids, signed=signed)
         if stats is not None:
             stats["proxy_clip_frac"] = ((valid & ~keep).sum() / n_valid).item()
             stats["abs_logratio_mean"] = (dis[valid].mean()).item()

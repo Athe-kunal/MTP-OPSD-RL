@@ -419,3 +419,49 @@ phase** (unclipped soft-KL at the same LR: 0% / 82% / 94% / 75%).
 - Practical consequence: **the KL gradient-recovery trick reproduces forward KL exactly and cheaply, but forward
   KL — with or without token-level clipping — does not reproduce OPSD's gains in the paper recipe.** The memory
   advantage therefore does not translate into OPSD-level accuracy without a different, KL-free objective.
+
+### 6.3 Direction-aware soft-KL (keep only teacher-disliked tokens): result
+
+**Rule (KL-free).** Per token, r = log p(x) − log q(x) from the two CEs. Keep tokens with r > 0 (the teacher
+dislikes the student's token, so the KL gradient pushes it down and moves mass to the teacher's preference);
+drop tokens with r ≤ 0 (the "pull-up" part). A token-level analogue of OPSD's asymmetric per-entry clip.
+First completion token masked (otherwise r ≫ 0 there and the template artifact returns). Calibration at step 0:
+keeps 72% of tokens. Paper recipe (non-thinking student, 1024, lr 5e-6), DDP on 2 GPUs (effective batch 32),
+eval as in §6.2 (thinking mode, 90 problems, sharded over GPUs 2–3). Mode `dir_down` in `soft_kl.proxy_keep_mask`.
+
+**Training dynamics — the rule overshoots.**
+
+| | first 10 steps | step 50 | last 10 steps |
+|---|---|---|---|
+| tokens dropped (teacher likes it ≥ student) | 31% | **81%** | **82%** |
+| mean \|log p(x) − log q(x)\| | 0.141 | 0.181 | **0.216** |
+| grad norm | 0.398 | 0.122 | 0.087 |
+| stray `</think>` in rollouts | 0% | 0% | 0% |
+
+Pushing down only the student's over-predicted tokens, with no pull-up, drives the student *below* the teacher
+on its own tokens: by step 50, 81% of tokens are ones the teacher is more confident about than the student and
+are dropped, so training continues on ~18% of tokens, and student–teacher disagreement **grows** (0.14 → 0.22)
+instead of shrinking. A one-sided rule has no restoring force.
+
+**Evaluation** (step 100, thinking mode, Avg@12, all 90 problems):
+
+| Model | AIME24 | AIME25 | HMMT25 | **all 90** | mean tokens |
+|---|---|---|---|---|---|
+| base | 49.2 | 34.2 | 23.6 | **35.6** | 18.5k |
+| OPSD 1024 (paper recipe) | 55.3 | 41.9 | 27.8 | **41.7** | 21.5k |
+| soft-KL 1024 | 48.9 | 34.4 | 24.7 | **36.0** | 17.6k |
+| soft-KL 1024 + proxy clip d > 0.3 | 48.9 | 36.4 | 21.7 | **35.6** | 18.4k |
+| **soft-KL 1024 + direction-aware** | 46.4 | 35.0 | 25.0 | **35.5** | 17.0k |
+
+| Comparison (paired, 95% CI) | diff | 95% CI | better / worse |
+|---|---|---|---|
+| direction-aware − base | −0.2 | [−4.1, +3.6] | 26 / 25 |
+| **direction-aware − OPSD** | **−6.2 *** | [−10.5, −2.1] | 13 / 31 |
+| direction-aware − soft-KL | −0.6 | [−3.0, +1.9] | 17 / 21 |
+| direction-aware − proxy clip | −0.2 | [−3.5, +3.0] | 22 / 19 |
+
+**Conclusion.** A token-level, KL-free imitation of OPSD's asymmetry does not reproduce its gain either. All
+three soft-KL variants under the paper recipe (plain, proxy clip, direction-aware) land at base level
+(35.5–36.0) and ~6 points below OPSD. OPSD's asymmetry acts *within* each token's distribution (it keeps the
+"push down over-predicted entries" part on every token while still pulling toward the rest of the teacher);
+at the token level the same idea either removes too little (proxy clip) or becomes unstable (direction-aware).
