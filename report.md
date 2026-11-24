@@ -379,3 +379,43 @@ with p ≈ 1, the teacher gives ending the turn q ≈ 0.
   the teacher in the same register, targets the cause directly.
 - Caveat: step 0 (base model), 64 problems; the mix may shift during training (re-run the script with
   `--adapter <checkpoint>`).
+
+### 6.2 Training with the KL-free proxy clip (d > 0.3): result
+
+**Run.** Paper recipe (non-thinking student, teacher thinking template, 1024 tokens, lr 5e-6, 100 steps, packed
+forward), soft-KL with tokens dropped when d = |log p(x) − log q(x)| > 0.3 (per token; no KL computed anywhere).
+Calibrated on 64 rollouts to drop ~12% at step 0, always including the template-artifact first token.
+Eval: thinking mode, 90 problems × 12, sharded over 2 GPUs (`eval_combined.py --shards 2`).
+
+**Training.** Dropped share 11.2% (first 10 steps) → 9.6% (last 10), shrinking as student and teacher converge;
+mean d 0.182 → 0.153; grad norm 0.067 → 0.022 (OPSD: 0.036 → 0.017). **Stray `</think>` in rollouts: 0% in every
+phase** (unclipped soft-KL at the same LR: 0% / 82% / 94% / 75%).
+
+| Model (step 100, thinking eval, Avg@12) | AIME24 | AIME25 | HMMT25 | **all 90** | mean tokens |
+|---|---|---|---|---|---|
+| base | 49.2 | 34.2 | 23.6 | **35.6** | 18.5k |
+| OPSD 1024 (paper recipe) | 55.3 | 41.9 | 27.8 | **41.7** | 21.5k |
+| soft-KL 1024 | 48.9 | 34.4 | 24.7 | **36.0** | 17.6k |
+| **soft-KL 1024 + proxy clip d > 0.3** | 48.9 | 36.4 | 21.7 | **35.6** | 18.4k |
+
+| Comparison (all 90, paired, 95% CI) | diff | 95% CI | better / worse |
+|---|---|---|---|
+| proxy clip − base | −0.0 | [−2.8, +2.7] | 19 / 23 |
+| proxy clip − soft-KL (unclipped) | −0.4 | [−2.9, +2.1] | 21 / 24 |
+| **proxy clip − OPSD** | **−6.0 *** | [−9.6, −2.7] | 14 / 36 |
+
+**Conclusions.**
+- **The template artifact is not why soft-KL lags OPSD.** Removing it completely (0% stray `</think>`) changes
+  accuracy by −0.4 (n.s.).
+- **Dropping the high-disagreement tokens is not what makes OPSD's clip work.** A token-level clip that removes
+  ~10% of tokens — the same tokens OPSD's clip acts on most (formatting, discourse, template) — gives no gain.
+- **Gradient magnitude is not the explanation** either: the clipped soft-KL run's grad norm ends close to OPSD's.
+- What remains is the **structure of OPSD's per-entry clip**: within every token it removes only the vocabulary
+  entries where the teacher puts much more mass than the student and keeps the rest, so its gradient
+  (Q_A p − q_A) pulls toward a truncated, renormalized teacher rather than the full teacher. That is a different
+  objective from forward KL (clipped per token or not), and it is the objective that produces OPSD's +6 here.
+  Expressing it needs per-entry teacher/student probabilities, i.e. the full-vocabulary computation the soft-KL
+  trick avoids.
+- Practical consequence: **the KL gradient-recovery trick reproduces forward KL exactly and cheaply, but forward
+  KL — with or without token-level clipping — does not reproduce OPSD's gains in the paper recipe.** The memory
+  advantage therefore does not translate into OPSD-level accuracy without a different, KL-free objective.
