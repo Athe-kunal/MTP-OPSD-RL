@@ -129,6 +129,14 @@ class CustomScriptArguments(ScriptArguments):
         metadata={"help": "soft_kl only, KL-free: drop this fraction of tokens with the largest |CE_T - CE_S| "
                           "(teacher/student disagreement on the sampled token). 0 = off."},
     )
+    soft_kl_proxy_clip_mode: str = field(
+        default="",
+        metadata={"help": "soft_kl only, KL-free token selection on d=|CE_T - CE_S|: frac | frac_seq | mad_seq | thr ('' = off)."},
+    )
+    soft_kl_proxy_clip_param: float = field(
+        default=0.0,
+        metadata={"help": "Parameter of soft_kl_proxy_clip_mode: fraction (frac, frac_seq), k (mad_seq) or d threshold in nats (thr)."},
+    )
     mask_first_completion_token: bool = field(
         default=False,
         metadata={"help": "Exclude the first completion token of every row from the loss (both losses)."},
@@ -328,6 +336,8 @@ if __name__ == "__main__":
         packed_attention=script_args.packed_attention,
         soft_kl_proxy_clip_frac=script_args.soft_kl_proxy_clip_frac if script_args.soft_kl_proxy_clip_frac > 0 else None,
         mask_first_completion_token=script_args.mask_first_completion_token,
+        soft_kl_proxy_clip_mode=script_args.soft_kl_proxy_clip_mode or None,
+        soft_kl_proxy_clip_param=script_args.soft_kl_proxy_clip_param,
     )
 
     if training_args.eval_strategy != "no":

@@ -34,6 +34,23 @@ BENCHES = {  # name -> (hf id, split, problem key, answer key, id key)
 REPO = pathlib.Path(__file__).resolve().parents[3]
 
 
+def summarize(items, val_n, benches):
+    """Avg/Pass/Maj@n etc. per benchmark and over all items."""
+    def summary(sel):
+        n = len(sel)
+        toks = [g["num_tokens"] for it in sel for g in it["generations"]]
+        return {"num_problems": n,
+                "avg_at_n_pct": 100 * sum(it["num_correct"] for it in sel) / (n * val_n),
+                "pass_at_n_pct": 100 * sum(it["pass_at_n"] for it in sel) / n,
+                "maj_at_n_pct": 100 * sum(it["majority_vote_correct"] for it in sel) / n,
+                "format_rate_pct": 100 * sum(g["formatted"] for it in sel for g in it["generations"]) / (n * val_n),
+                "truncated_pct": 100 * sum(g["finish_reason"] == "length" for it in sel for g in it["generations"]) / (n * val_n),
+                "mean_tokens": sum(toks) / len(toks)}
+    metrics = {b: summary([it for it in items if it["bench"] == b]) for b in benches if any(it["bench"] == b for it in items)}
+    metrics["all"] = summary(items)
+    return metrics
+
+
 # ----------------------------------------------------------------------------- worker
 def worker(a):
     import torch
@@ -47,8 +64,8 @@ def worker(a):
     out_json = pathlib.Path(a.out_json)
     tok = AutoTokenizer.from_pretrained(a.base_model)
 
-    # 1) model: base weights + LoRA served by vLLM (NOT merged: merging into bf16 weights rounds away a large
-    #    part of a small LoRA update -- measured KL(PEFT||merged) = 0.083/token vs adapter effect 0.207)
+    # 1) model: base weights + LoRA served by vLLM (NOT merged: merging into bf16 weights rounds away part of a
+    #    small LoRA update; unmerged vLLM-LoRA matches the trained model at the engine noise floor)
     model_path, merged_dir, lora_req = a.base_model, None, None
     if a.adapter and a.merge:
         from peft import PeftModel
@@ -62,7 +79,7 @@ def worker(a):
         from vllm.lora.request import LoRARequest
         lora_req = LoRARequest("adapter", 1, a.adapter)
 
-    # 2) all benchmarks -> one prompt list
+    # 2) all benchmarks -> one prompt list (optionally one data-parallel shard of it)
     items = []
     for bench in a.benches:
         hf, split, pk, ak, ik = BENCHES[bench]
@@ -73,7 +90,9 @@ def worker(a):
                                              enable_thinking=(a.mode == "thinking"))
             items.append({"bench": bench, "problem_id": ex.get(ik, i), "problem": ex[pk],
                           "ground_truth": str(ex[ak]), "prompt": prompt})
-    print(f"[worker] {len(items)} problems x {a.val_n} samples, mode={a.mode}, model={model_path}", flush=True)
+    if a.num_shards > 1:
+        items = items[a.shard::a.num_shards]                     # data-parallel split across GPUs
+    print(f"[worker] {len(items)} problems x {a.val_n} samples, mode={a.mode}, shard {a.shard}/{a.num_shards}, model={model_path}", flush=True)
 
     # 3) one vLLM call
     lora_kw = {"enable_lora": True, "max_lora_rank": 64, "max_loras": 1, "max_cpu_loras": 1} if lora_req else {}
@@ -100,22 +119,10 @@ def worker(a):
                   majority_vote_correct=bool(fp) and bool(grade_answer(Counter(fp).most_common(1)[0][0], it["ground_truth"])))
         del it["prompt"]
 
-    def summary(sel):
-        n = len(sel)
-        toks = [g["num_tokens"] for it in sel for g in it["generations"]]
-        return {"num_problems": n,
-                "avg_at_n_pct": 100 * sum(it["num_correct"] for it in sel) / (n * a.val_n),
-                "pass_at_n_pct": 100 * sum(it["pass_at_n"] for it in sel) / n,
-                "maj_at_n_pct": 100 * sum(it["majority_vote_correct"] for it in sel) / n,
-                "format_rate_pct": 100 * sum(g["formatted"] for it in sel for g in it["generations"]) / (n * a.val_n),
-                "truncated_pct": 100 * sum(g["finish_reason"] == "length" for it in sel for g in it["generations"]) / (n * a.val_n),
-                "mean_tokens": sum(toks) / len(toks)}
-
-    metrics = {b: summary([it for it in items if it["bench"] == b]) for b in a.benches}
-    metrics["all"] = summary(items)
+    metrics = summarize(items, a.val_n, a.benches)
     res = {"run": a.run, "step": a.step, "mode": a.mode, "adapter": a.adapter, "base_model": a.base_model,
            "val_n": a.val_n, "temperature": a.temperature, "top_p": top_p, "max_new_tokens": a.max_new_tokens,
-           "generation_minutes": round(gen_min, 1), "metrics": metrics, "results": items}
+           "generation_minutes": round(gen_min, 1), "shard": a.shard, "num_shards": a.num_shards, "metrics": metrics, "results": items}
     tmp = out_json.with_suffix(".tmp")
     tmp.write_text(json.dumps(res, indent=1))
     tmp.rename(out_json)
@@ -173,44 +180,77 @@ def scheduler(a):
             f.write(json.dumps({"run": run, "step": step, "mode": mode, "minutes": r["generation_minutes"],
                                 **{f"{b}_{k}": round(v, 3) for b, m in r["metrics"].items() for k, v in m.items()}}) + "\n")
 
-    pending = list(jobs)
+    N = a.shards
+
+    def job_name(job):
+        run, step, _, mode = job
+        return f"{run}_step{step}_{mode}"
+
+    def shard_path(job, k):
+        return out_dir / (f"{job_name(job)}.json" if N == 1 else f"{job_name(job)}.shard{k}of{N}.json")
+
+    logged = set()
+
+    def merge_if_complete(job):
+        """True exactly once per job: when its final result file is (newly) complete."""
+        final = out_dir / f"{job_name(job)}.json"
+        if job_name(job) in logged:
+            return False
+        if N == 1 or final.exists():
+            done = final.exists()
+            if done:
+                logged.add(job_name(job))
+            return done
+        parts = [shard_path(job, k) for k in range(N)]
+        if not all(x.exists() for x in parts):
+            return False
+        rs = [json.loads(x.read_text()) for x in parts]
+        items = [it for r in rs for it in r["results"]]
+        merged = {**{k: v for k, v in rs[0].items() if k not in ("results", "metrics", "shard")},
+                  "num_shards": N, "generation_minutes": max(r["generation_minutes"] for r in rs),
+                  "metrics": summarize(items, a.val_n, a.benches), "results": items}
+        final.write_text(json.dumps(merged, indent=1))
+        logged.add(job_name(job))
+        return True
+
+    pending = []
+    for job in jobs:
+        if (out_dir / f"{job_name(job)}.json").exists():
+            print(f"[skip] {job_name(job)}", flush=True); continue
+        if job[2] is not None and not (job[2] / "adapter_model.safetensors").exists():
+            print(f"[missing] {job_name(job)}: {job[2]}", flush=True); continue
+        pending += [(job, k) for k in range(N) if not shard_path(job, k).exists()]
     free = list(a.gpus)
     while pending or procs:
         while pending and free:
-            job = pending.pop(0)
+            job, k = pending.pop(0)
             run, step, ckpt, mode = job
-            name = f"{run}_step{step}_{mode}"
-            res = out_dir / f"{name}.json"
-            if res.exists():
-                print(f"[skip] {name}", flush=True); continue
-            if ckpt is not None and not (ckpt / "adapter_model.safetensors").exists():
-                print(f"[missing] {name}: {ckpt}", flush=True); continue
+            res = shard_path(job, k)
             gpu = free.pop(0)
             cmd = [sys.executable, __file__, "--worker", "--out_json", str(res), "--run", run, "--step", str(step),
                    "--mode", mode, "--base_model", a.base_model, "--val_n", str(a.val_n), "--temperature", str(a.temperature),
                    "--max_new_tokens", str(a.max_new_tokens), "--gpu_mem", str(a.gpu_mem),
-                   "--seed", str(a.seed), "--benches", *a.benches] + (["--adapter", str(ckpt)] if ckpt else []) + (["--top_p", str(a.top_p)] if a.top_p is not None else [])
-            logf = open(out_dir / f"{name}.log", "w")
+                   "--seed", str(a.seed), "--benches", *a.benches, "--shard", str(k), "--num_shards", str(N)] \
+                + (["--adapter", str(ckpt)] if ckpt else []) + (["--top_p", str(a.top_p)] if a.top_p is not None else [])
+            logf = open(res.with_suffix(".log"), "w")
             p = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True,
                                  env={**os.environ, "CUDA_VISIBLE_DEVICES": gpu})
-            procs[gpu] = (p, job, logf)
-            print(f"[start] {name} on GPU {gpu}", flush=True)
+            procs[gpu] = (p, (job, k), logf)
+            print(f"[start] {job_name(job)} shard {k}/{N} on GPU {gpu}", flush=True)
         time.sleep(20)
-        for gpu, (p, job, logf) in list(procs.items()):
+        for gpu, (p, (job, k), logf) in list(procs.items()):
             if p.poll() is None:
                 continue
             logf.close()
-            run, step, _, mode = job
-            name = f"{run}_step{step}_{mode}"
-            res = out_dir / f"{name}.json"
-            if p.returncode == 0 and res.exists():
-                if not a.no_tb:
-                    log_tb(job, res)
-                print(f"[done] {name}: " + json.dumps({b: round(m["avg_at_n_pct"], 2) for b, m in json.loads(res.read_text())["metrics"].items()}), flush=True)
-            else:
-                print(f"[fail] {name} rc={p.returncode} (see {name}.log)", flush=True)
+            ok = p.returncode == 0 and shard_path(job, k).exists()
+            print(f"[{'shard done' if ok else 'fail'}] {job_name(job)} shard {k}/{N} rc={p.returncode}", flush=True)
             del procs[gpu]
             free.append(gpu)
+            if ok and merge_if_complete(job):
+                res = out_dir / f"{job_name(job)}.json"
+                if not a.no_tb:
+                    log_tb(job, res)
+                print(f"[done] {job_name(job)}: " + json.dumps({b: round(m["avg_at_n_pct"], 2) for b, m in json.loads(res.read_text())["metrics"].items()}), flush=True)
     print("ALL EVAL JOBS FINISHED", flush=True)
 
 
@@ -225,6 +265,7 @@ if __name__ == "__main__":
     p.add_argument("--modes", nargs="+", default=["thinking"], choices=["thinking", "nonthinking"])
     p.add_argument("--gpus", nargs="+", default=["0", "1", "2", "3"])
     p.add_argument("--out_name", default="eval_combined", help="output subdirectory of --exp")
+    p.add_argument("--shards", type=int, default=1, help="split each model's problems across this many GPUs (data parallel)")
     p.add_argument("--no_tb", action="store_true", help="do not write tensorboard scalars (smoke tests)")
     # shared
     p.add_argument("--base_model", default="Qwen/Qwen3-1.7B")
@@ -238,6 +279,7 @@ if __name__ == "__main__":
     # worker
     p.add_argument("--out_json"); p.add_argument("--run"); p.add_argument("--step", type=int)
     p.add_argument("--mode", default="thinking"); p.add_argument("--adapter", default=None)
+    p.add_argument("--shard", type=int, default=0); p.add_argument("--num_shards", type=int, default=1)
     p.add_argument("--merge", action="store_true", help="merge LoRA into bf16 weights (faster but LOSSY; not recommended)")
     args = p.parse_args()
     worker(args) if args.worker else scheduler(args)

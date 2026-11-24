@@ -62,8 +62,45 @@ def per_token_forward_kl(W, h_s, h_t, chunk=1024):
     return torch.cat(out)
 
 
+def proxy_keep_mask(dis, valid, mode, param, seq_ids=None):
+    """Which tokens to KEEP given the disagreement dis = |log p(x) - log q(x)| (no KL involved).
+
+    mode="frac"     : drop the top `param` fraction of valid tokens in the whole batch
+    mode="frac_seq" : drop the top `param` fraction of valid tokens within each generation (seq_ids)
+    mode="mad_seq"  : per generation, drop robust outliers: log d > median + param * 1.4826 * MAD (log d)
+    mode="thr"      : drop tokens with d > param (nats)
+    """
+    keep = valid.clone()
+    if mode == "thr":
+        return keep & (dis <= param)
+    groups = [valid] if mode == "frac" else [valid & (seq_ids == r) for r in seq_ids[valid].unique()]
+    for g in groups:
+        n = int(g.sum())
+        if n == 0:
+            continue
+        d = dis[g]
+        if mode in ("frac", "frac_seq"):
+            k = int(round(param * n))
+            if k >= n:
+                drop = torch.ones_like(d, dtype=torch.bool)
+            elif k > 0:
+                drop = d > d.kthvalue(n - k).values
+            else:
+                continue
+        elif mode == "mad_seq":
+            ld = torch.log(d + 1e-6)
+            med = ld.median()
+            mad = (ld - med).abs().median()
+            drop = ld > med + param * 1.4826 * mad
+        else:
+            raise ValueError(f"unknown proxy clip mode {mode}")
+        idx = g.nonzero(as_tuple=True)[0]
+        keep[idx[drop]] = False
+    return keep
+
+
 def soft_kl_loss(W, h_s, h_t, labels, token_clip=None, compute_kl=False, stats=None, fp32=False, tau=1.0,
-                 proxy_clip_frac=None):
+                 proxy_clip_frac=None, proxy_clip_mode=None, proxy_clip_param=None, seq_ids=None):
     """Loss whose gradient w.r.t. h_s equals that of
         sum_i KL(q_i || p_i) / num_valid                          (token_clip=None)
         sum_i clamp(KL(q_i || p_i), max=token_clip) / num_valid   (per-TOKEN clip)
@@ -83,6 +120,9 @@ def soft_kl_loss(W, h_s, h_t, labels, token_clip=None, compute_kl=False, stats=N
             the largest |CE_T - CE_S| = |log p(x) - log q(x)| -- the teacher/student disagreement on the
             sampled token, which ranks tokens almost like the per-token KL (Spearman 0.98, report §6).
             Uses only the per-token CEs the loss computes anyway: no extra vocabulary pass, no KL.
+            (Shorthand for proxy_clip_mode="frac", proxy_clip_param=proxy_clip_frac.)
+    proxy_clip_mode / proxy_clip_param / seq_ids: general KL-free selection, see proxy_keep_mask;
+            seq_ids [N] = generation index of each position (needed for the per-sequence modes).
 
     The returned VALUE is CE_student + CE_teacher (not the KL); only its gradient is meaningful.
     """
@@ -108,18 +148,13 @@ def soft_kl_loss(W, h_s, h_t, labels, token_clip=None, compute_kl=False, stats=N
     # but backward sends  -(grad w.r.t. h_t_aug)  into h_s.
     h_t_aug = h_t + (h_s.detach() - h_s)
 
-    if proxy_clip_frac is not None:
+    if proxy_clip_frac is not None and proxy_clip_mode is None:
+        proxy_clip_mode, proxy_clip_param = "frac", proxy_clip_frac
+    if proxy_clip_mode is not None:
         ce_s = ce_per_token(W, h_s, labels)                      # -log p(x)   (with grad)
         ce_t = ce_per_token(W, h_t_aug, labels)                  # -log q(x)   (value from h_t)
         dis = (ce_t - ce_s).detach().abs()                       # |log p(x) - log q(x)|
-        keep = valid.clone()
-        k = int(round(proxy_clip_frac * int(valid.sum())))
-        n = int(valid.sum())
-        if k >= n:
-            keep &= False
-        elif k > 0:
-            thr = dis[valid].kthvalue(n - k).values              # the k largest valid tokens are > thr
-            keep &= dis <= thr
+        keep = proxy_keep_mask(dis, valid, proxy_clip_mode, proxy_clip_param, seq_ids)
         if stats is not None:
             stats["proxy_clip_frac"] = ((valid & ~keep).sum() / n_valid).item()
             stats["abs_logratio_mean"] = (dis[valid].mean()).item()

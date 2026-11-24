@@ -137,3 +137,25 @@ def test_mask_first_completion_token():
     out = stub._maybe_mask_first(labels)
     assert out.tolist() == [[-100, -100, 6, 7], [-100, -100, -100, 9], [-100, -100, -100, -100], [-100, 2, -100, -100]]
     assert labels[0, 1] == 5                        # input not modified in place
+
+
+def test_proxy_threshold_mode_gradient_is_kl_on_kept_tokens():
+    W, h_s, h_t, labels = make(8)
+    s = F.log_softmax(h_s @ W.T, -1); t = F.log_softmax(h_t @ W.T, -1)
+    valid = labels != -100; lab = labels.clamp(min=0)
+    dis = (s.gather(-1, lab[:, None]) - t.gather(-1, lab[:, None]))[:, 0].abs().detach()
+    thr = dis[valid].median().item()
+    keep = valid & (dis <= thr)
+    ref = (t.exp() * (t - s)).sum(-1)[keep].sum() / valid.sum()
+    seq = torch.arange(N) // 10
+    g_ref = grad_hs(ref, h_s)
+    g_new = grad_hs(soft_kl_loss(W, h_s, h_t, labels, proxy_clip_mode="thr", proxy_clip_param=thr, seq_ids=seq), h_s)
+    assert torch.allclose(g_new, g_ref, atol=1e-10)
+
+
+def test_proxy_per_sequence_fraction():
+    from mtp_opsd_rl.soft_kl import proxy_keep_mask
+    dis = torch.tensor([5., 1, 1, 1, 1, 9, 2, 2, 2, 2.])
+    seq = torch.tensor([0] * 5 + [1] * 5)
+    keep = proxy_keep_mask(dis, torch.ones(10, dtype=torch.bool), "frac_seq", 0.2, seq)
+    assert keep.tolist() == [False, True, True, True, True, False, True, True, True, True]   # top-1 of EACH sequence

@@ -164,6 +164,8 @@ class OPSDTrainer(SFTTrainer):
         soft_kl_fp32: bool = False,
         packed_attention: bool = True,
         soft_kl_proxy_clip_frac: float | None = None,
+        soft_kl_proxy_clip_mode: str | None = None,
+        soft_kl_proxy_clip_param: float | None = None,
         mask_first_completion_token: bool = False,
     ):
         self.model_name_or_path = model if isinstance(model, str) else model.config._name_or_path
@@ -224,6 +226,8 @@ class OPSDTrainer(SFTTrainer):
         # KL-free per-token clip on |CE_T - CE_S| (soft-KL only) and removal of the first completion token
         # (where the student/teacher template mismatch concentrates ~24% of all KL, report §5-6)
         self.soft_kl_proxy_clip_frac = soft_kl_proxy_clip_frac
+        self.soft_kl_proxy_clip_mode = soft_kl_proxy_clip_mode
+        self.soft_kl_proxy_clip_param = soft_kl_proxy_clip_param
         self.mask_first_completion_token = mask_first_completion_token
         if packed_attention and getattr(self.model.config, "_attn_implementation", None) != "flash_attention_2":
             warnings.warn("packed_attention needs attn_implementation=flash_attention_2; falling back to the padded "
@@ -886,6 +890,9 @@ class OPSDTrainer(SFTTrainer):
             fp32=getattr(self, "soft_kl_fp32", False),
             tau=self.temperature,
             proxy_clip_frac=getattr(self, "soft_kl_proxy_clip_frac", None),
+            proxy_clip_mode=getattr(self, "soft_kl_proxy_clip_mode", None),
+            proxy_clip_param=getattr(self, "soft_kl_proxy_clip_param", None),
+            seq_ids=torch.arange(labels.shape[0], device=labels.device).repeat_interleave(labels.shape[1]),
         )
         for k, v in stats.items():
             self._metrics["train"][f"soft_kl/{k}"].append(v)

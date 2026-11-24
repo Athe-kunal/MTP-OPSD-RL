@@ -4,7 +4,7 @@
 # Paper LR schedule = linear decay over ~28k steps (30 epochs) -> still 99.6% of peak at step 100,
 # so for a 100-step run we use a constant LR.
 #
-# Usage (from repo root):  METHOD=explicit|soft_kl GPU=2 PORT=12960 [LR=5e-6] [MAXC=1024] [JSD_CLIP=0.05 (explicit; 0=off)] [STUDENT_THINKING=False] [PACKED=True] [PROXY_CLIP=0 (soft_kl, fraction)] [MASK_FIRST=False] [LOG_KL=False] [RUN=name] bash src/mtp_opsd_rl/scripts/train_opsd_1b_1gpu.sh
+# Usage (from repo root):  METHOD=explicit|soft_kl GPU=2 PORT=12960 [LR=5e-6] [MAXC=1024] [JSD_CLIP=0.05 (explicit; 0=off)] [STUDENT_THINKING=False] [PACKED=True] [PROXY_CLIP=0 (soft_kl, fraction)] [PROXY_MODE=thr|frac|frac_seq|mad_seq PROXY_PARAM=0.3] [MASK_FIRST=False] [LOG_KL=False] [RUN=name] bash src/mtp_opsd_rl/scripts/train_opsd_1b_1gpu.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 REPO_ROOT="$(cd ../.. && pwd)"
@@ -24,7 +24,7 @@ export TRL_EXPERIMENTAL_SILENCE=1
 if [[ "$METHOD" == "explicit" ]]; then
   LOSS_ARGS=(--jsd_token_clip "${JSD_CLIP:-0.05}")                       # repo loss: explicit forward KL, per-vocab-entry clip
 elif [[ "$METHOD" == "soft_kl" ]]; then
-  LOSS_ARGS=(--jsd_token_clip 0 --soft_kl --soft_kl_fp32 --soft_kl_log_kl "${LOG_KL:-False}" --soft_kl_token_clip "${TOKEN_CLIP:-0}" --soft_kl_proxy_clip_frac "${PROXY_CLIP:-0}")   # exact forward-KL grad, no clip
+  LOSS_ARGS=(--jsd_token_clip 0 --soft_kl --soft_kl_fp32 --soft_kl_log_kl "${LOG_KL:-False}" --soft_kl_token_clip "${TOKEN_CLIP:-0}" --soft_kl_proxy_clip_frac "${PROXY_CLIP:-0}" --soft_kl_proxy_clip_mode "${PROXY_MODE:-}" --soft_kl_proxy_clip_param "${PROXY_PARAM:-0}")   # exact forward-KL grad, no clip
 else
   echo "unknown METHOD=$METHOD"; exit 1
 fi

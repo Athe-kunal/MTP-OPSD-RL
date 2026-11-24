@@ -338,3 +338,44 @@ directly.
   91–98% of the KL mass), and it is free in soft-KL: both per-token CEs are already computed. It also flags the
   template-artifact first token (huge CE_T).
 - Caveat: measured at step 0 on 64 problems; should be re-checked on a trained checkpoint.
+
+### 6.1 Which tokens carry the disagreement?
+
+Same 64 rollouts (base model, step 0). For every token, d = |log p(x) − log q(x)| from the two CEs only (no KL).
+Top 10% by d = 7,983 of 79,832 tokens (d ≥ 0.29). Script: `src/mtp_opsd_rl/scripts/disagreement_tokens.py`;
+counts in `outputs/kl_proxy/disagreement_tokens.json`. Categories are a simple heuristic.
+
+| Token category | share of all tokens | share of top-10% tokens | enrichment | teacher dislikes the student's token (log p > log q) |
+|---|---|---|---|---|
+| first completion token ("We…") | 0.1% | 0.8% | **10×** | 100% |
+| special tags (`<\|im_end\|>`, `</think>`) | 0.1% | 0.5% | **5.8×** | 100% |
+| discourse / filler words (So, Let, we, the, is…) | 7.0% | 17.1% | **2.4×** | 72% |
+| other words / subwords | 21.3% | 38.6% | 1.8× | 74% |
+| math / LaTeX / punctuation / markdown | 33.4% | 25.7% | 0.8× | 80% |
+| single-letter variables | 6.6% | 4.2% | 0.6× | 80% |
+| numbers | 21.6% | 9.6% | **0.4×** | 78% |
+| whitespace / newline | 9.9% | 3.5% | 0.4× | 77% |
+
+**Most frequent top-disagreement tokens** are formatting: ` **` (markdown bold, 386×, mean d 1.49), `:\n\n`
+(308×), `---\n\n` (horizontal rule, 142×), `.\n\n`, plus `So`, `Let`, `the`, `is`, and the first token `We`
+(154×, mean d 13.1). The **largest single disagreements (d 15–27)** are `<|im_end|>`: the student ends its answer
+with p ≈ 1, the teacher gives ending the turn q ≈ 0.
+
+**Reading.**
+- In ~75–80% of high-disagreement tokens the teacher dislikes the student's choice (student confident, teacher
+  not). The pattern is the **student/teacher template mismatch extending beyond the first token**: the
+  non-thinking student writes in polished answer style (markdown bold, `---` separators, "### Final Answer",
+  then ends the turn), while the teacher reads it under the thinking template, where the text should be plain
+  reasoning prose ending in `</think>`. Most of the disagreement is about **formatting and register, not math**.
+- Mathematical content is under-represented (numbers 0.4×, variables 0.6×). The content tokens that do appear
+  are often notation choices that differ from the reference solution (the teacher nudging toward the
+  solution's variable names) — closer to "copy the reference" than to reasoning.
+- **Implication for clipping.** Clipping the top-disagreement tokens (OPSD's clip, or our free proxy clip)
+  mainly removes formatting/template noise. This supports the OPSD authors' "style tokens dominate" observation
+  and is a plausible reason the clipped objective helps while the true KL does not: the true KL spends its
+  updates teaching the student the teacher's register.
+- **Implication for the recipe.** Clipping treats the symptom; the cause is the student and teacher being in
+  different modes. Matching the templates (README's non-thinking variant), or presenting the student's answer to
+  the teacher in the same register, targets the cause directly.
+- Caveat: step 0 (base model), 64 problems; the mix may shift during training (re-run the script with
+  `--adapter <checkpoint>`).
