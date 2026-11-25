@@ -28,7 +28,8 @@ from opsd_trainer import OPSDTrainer  # noqa: E402
 p = argparse.ArgumentParser()
 p.add_argument("--rollouts", required=True)
 p.add_argument("--lengths", type=int, nargs="+", default=[1024, 2048, 4096])
-p.add_argument("--methods", nargs="+", default=["explicit", "soft_kl"])
+p.add_argument("--methods", nargs="+", default=["explicit", "soft_kl"],
+               help="explicit | soft_kl | soft_kl_fp32 | soft_kl_fp32_B | soft_kl_fp32_D")
 p.add_argument("--reps", type=int, default=3, help="timed repetitions per config (after 1 warm-up)")
 p.add_argument("--jsd_token_clip", type=float, default=0.05)
 p.add_argument("--out", default="outputs/bench_memory_once/results.json")
@@ -57,7 +58,13 @@ def make_stub(method):
     """Just enough of OPSDTrainer for compute_loss / _compute_soft_kl_loss to run unchanged."""
     s = SimpleNamespace(
         soft_kl=method.startswith("soft_kl"), soft_kl_token_clip=None, soft_kl_log_kl=False,
-        soft_kl_fp32=(method == "soft_kl_fp32"),
+        soft_kl_fp32=method.startswith("soft_kl_fp32"),
+        mask_first_completion_token=False,
+        # exact OPSD clip on a candidate set (report §6.6): B = student top-20 + <think>, D = teacher top-5
+        soft_kl_set_clip_k=20 if method.endswith("_B") else None,
+        soft_kl_set_clip_extra_ids=[tok.convert_tokens_to_ids("<think>")] if method.endswith("_B") else None,
+        soft_kl_set_clip_teacher_k=5 if method.endswith("_D") else 0,
+        soft_kl_set_clip=0.05,
         beta=0.0, temperature=1.1, top_k_loss=None, use_thinking_machines_loss=False,
         jsd_token_clip=args.jsd_token_clip, use_ema_teacher=False, fixed_teacher=True,
         accelerator=SimpleNamespace(unwrap_model=lambda m: m),
@@ -65,6 +72,7 @@ def make_stub(method):
         generalized_jsd_loss=OPSDTrainer.generalized_jsd_loss, packed_attention=not args.legacy_padded,
     )
     s._completion_forward = MethodType(OPSDTrainer._completion_forward, s)
+    s._maybe_mask_first = MethodType(OPSDTrainer._maybe_mask_first, s)
     s._compute_soft_kl_loss = MethodType(OPSDTrainer._compute_soft_kl_loss, s)
     return s
 

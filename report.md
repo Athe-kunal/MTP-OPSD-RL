@@ -621,3 +621,64 @@ whether a 0.96 gradient match is enough. D is the leanest exact-ish version: the
 the teacher's ranking (teacher top-1 / 5 / 20 cover 0.93 / 0.997 / 1.000 in the screen), while in the student's
 ranking they are spread out (ranks 21-211 seen), so the student list in C is mostly redundant. `<think>` needs no
 special case in D: at the first position it is the teacher's top-1. Results to be added when all three evals finish.
+
+**Result for B (student top-20 + `<think>`, no teacher logits)** — thinking eval, step 100, Avg@12:
+
+| Model | AIME24 | AIME25 | HMMT25 | **All 90** | mean tokens |
+|---|---|---|---|---|---|
+| base | 49.2 | 34.2 | 23.6 | **35.6** | — |
+| OPSD (explicit, per-entry clip) | 55.3 | 41.9 | 27.8 | **41.7** | 21.5k |
+| OPSD, clip off | 46.9 | 32.5 | 22.8 | **34.1** | 16.4k |
+| soft-KL (no clip) | 48.9 | 34.4 | 24.7 | **36.0** | 17.6k |
+| **B: soft-KL + exact clip on student top-20 + `<think>`** | 53.9 | 43.3 | 28.6 | **41.9** | 22.2k |
+
+| Comparison (paired, 95% CI) | diff | 95% CI | better / worse |
+|---|---|---|---|
+| **B − base** | **+6.3 *** | [+2.4, +10.3] | 35 / 15 |
+| **B − OPSD** | **+0.3** | [−2.8, +3.3] | 22 / 19 |
+| B − soft-KL | +5.9 * | [+2.9, +9.4] | 29 / 10 |
+| B − OPSD clip off | +7.9 * | [+4.4, +11.7] | 35 / 9 |
+
+**B reproduces OPSD's gain** (+6.3 vs +6.0 over base; difference to OPSD +0.3, CI [−2.8, +3.3]) with soft-KL's memory
+profile and without computing any teacher logits. It also reproduces OPSD's longer thinking (22.2k vs 21.5k tokens;
+unclipped losses: 16–18k). Even with a 0.81–0.98 gradient match, applying the clip on the few entries where it
+matters most is enough. C and D evals pending. Caveat: single training seed.
+
+**Memory of B, C, D in training** (1024 tokens, batch 4 per device; `MEMPROF` lines logged on every micro-batch of the
+real runs, 800 per run; "loss adds" = peak allocated during the loss minus allocated before it; model + colocated vLLM
+already hold 50.5 GB in every run):
+
+| Run | loss adds (max) | peak allocated (max) |
+|---|---|---|
+| OPSD (explicit, clipped) | **12.3 GB** | 62.8 GB |
+| OPSD, clip off | 11.1 GB | 61.6 GB |
+| soft-KL, plain (run with true-KL logging on, `log_kl=True`) | 4.8 GB | 55.3 GB |
+| soft-KL, direction-aware | 3.6 GB | 54.2 GB |
+| **B: student top-20 + `<think>`** | **3.7 GB** | 54.2 GB |
+| C: B + teacher top-5 | 3.6 GB | 54.2 GB |
+| D: teacher top-5 only | 3.7 GB | 54.2 GB |
+
+- The exact candidate-set clip costs essentially no memory: B/C/D match the CE-pair-only soft-KL variant (3.6 GB),
+  ~3.3× below OPSD. Top-k indices come from no-grad chunked passes; the gradient touches only 21–26 lm_head rows per token.
+- The plain soft-KL run's 4.8 GB is the KL-logging pass (full-vocabulary, no grad), not the method.
+- `nvidia-smi` showed ~60 GB per GPU for all of these runs: that is memory *reserved* by the process (vLLM's fixed 60%
+  share plus PyTorch's cache), so it hardly changes between methods. Per-step allocated memory is the right comparison.
+- Not yet measured: B's loss memory at 2048 / 4096 tokens (where explicit OPSD runs out of memory, §2). Expected to stay
+  near soft-KL's (5.6 GB at 4096); to be confirmed with `bench_loss_memory.py`.
+
+**Queued follow-ups (run automatically after the C/D evals, GPUs 2-3 only;
+driver `outputs/think_sweep/d4096_chain.sh`):**
+1. Gate: continue only if D is not significantly worse than B or OPSD (paired 95% CI upper bound ≥ 0;
+   `outputs/think_sweep/decide_D.py`).
+2. Loss-memory benchmark at 1024 / 2048 / 4096 tokens: explicit OPSD vs soft-KL vs B vs D
+   (`bench_loss_memory.py --methods explicit soft_kl_fp32 soft_kl_fp32_B soft_kl_fp32_D`).
+3. Train D at 4096 completion tokens (`softkl_nothink_lr5e-6_len4096_setclipT5`, paper recipe) and evaluate it in
+   thinking mode → `analysis_d4096.md`.
+
+**Why 4096 is the comparison OPSD cannot make on this hardware.** We tried OPSD's explicit loss end to end at longer
+completions (A100 80 GB, batch 4 per device, colocated vLLM at 60%, §2): at **4096 tokens it ran out of memory** in the
+first loss step (`CUDA out of memory. Tried to allocate 4.64 GiB … 3.76 GiB is free`), and at 2048 it also failed
+(process at 75.5 GB, 2.3 GB allocation failed). Logs: `outputs/opsd_1.7b/logs/oomcheck_explicit_len{2048,4096}.log`.
+The isolated benchmark puts OPSD's loss at 50.5 GB at 4096 vs 5.6 GB for soft-KL (§1). So OPSD is capped at 1024
+completion tokens here (where ~50% of non-thinking answers are truncated), while soft-KL + clip can train at 4096 with
+the same batch and GPU.
