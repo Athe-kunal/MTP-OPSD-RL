@@ -682,3 +682,45 @@ first loss step (`CUDA out of memory. Tried to allocate 4.64 GiB … 3.76 GiB is
 The isolated benchmark puts OPSD's loss at 50.5 GB at 4096 vs 5.6 GB for soft-KL (§1). So OPSD is capped at 1024
 completion tokens here (where ~50% of non-thinking answers are truncated), while soft-KL + clip can train at 4096 with
 the same batch and GPU.
+
+**Results for C and D** (thinking eval, step 100, Avg@12; full table `outputs/think_sweep/eval_combined/analysis_setclipBCD.md`):
+
+| Model | candidate set | AIME24 | AIME25 | HMMT25 | **All 90** | mean tokens |
+|---|---|---|---|---|---|---|
+| base | — | 49.2 | 34.2 | 23.6 | **35.6** | — |
+| OPSD (explicit, per-entry clip) | full vocabulary | 55.3 | 41.9 | 27.8 | **41.7** | 21.5k |
+| soft-KL (no clip) | — | 48.9 | 34.4 | 24.7 | **36.0** | 17.6k |
+| B | student top-20 + `<think>` | 53.9 | 43.3 | 28.6 | **41.9** | 22.2k |
+| C | B + teacher top-5 | 52.5 | 39.7 | 29.7 | **40.6** | 21.6k |
+| **D** | **teacher top-5 only** | 55.8 | 40.8 | 29.4 | **42.0** | 21.7k |
+
+| Comparison (paired, 95% CI) | diff | 95% CI | better / worse |
+|---|---|---|---|
+| D − base | +6.4 * | [+2.8, +10.1] | 37 / 12 |
+| C − base | +5.0 * | [+1.4, +8.8] | 34 / 16 |
+| **D − OPSD** | **+0.4** | [−1.8, +2.6] | 23 / 21 |
+| C − OPSD | −1.0 | [−3.3, +1.3] | 20 / 22 |
+| D − B | +0.1 | [−2.7, +2.9] | 20 / 24 |
+| C − B | −1.3 | [−3.9, +1.2] | 21 / 22 |
+| D − soft-KL (no clip) | +6.0 * | [+3.1, +9.2] | 30 / 11 |
+
+**Reading.** All three candidate-set clips reproduce OPSD's gain; none differs significantly from OPSD or from each other
+(the B/C/D spread of 1.4 points is inside eval noise, single seed). D, the simplest and the one whose gradient match stays
+at 0.996 through training, has the tightest interval against OPSD ([−1.8, +2.6]) and is used for the 4096 run. The gate
+passed (D not worse than B or OPSD), so the memory benchmark and D@4096 training started at 05:08.
+
+**Loss memory at long completions: OPSD vs soft-KL vs B vs D** (same fixed batch of 4 real rollouts and harness as §1:
+one forward + backward of the trainer's `compute_loss`, no vLLM; "loss adds" = peak minus allocated before the loss;
+`outputs/bench_memory_once/results_setclip.json`, log `outputs/think_sweep/logs/bench_setclip.log`):
+
+| completion tokens | explicit OPSD | soft-KL (fp32) | B: + clip on student top-20 + `<think>` | **D: + clip on teacher top-5** | loss time OPSD / D (s) |
+|---|---|---|---|---|---|
+| 1024 | 12.1 GB | 3.5 GB | 3.6 GB | **3.6 GB** | 1.1 / 2.0 |
+| 2048 | 24.2 GB | 4.1 GB | 4.1 GB | **4.1 GB** | 2.0 / 3.9 |
+| 4096 | 48.3 GB | 5.5 GB | 6.7 GB | **5.5 GB** | 4.2 / 7.6 |
+
+- D costs **no measurable memory over plain soft-KL** at any length, and is **8.7× below OPSD at 4096** (5.5 vs 48.3 GB).
+  B costs 1.2 GB more at 4096: its candidate rows (21 per token, fp32) scale with the number of tokens.
+- The loss itself is ~1.8× slower than OPSD's (fp32 CE passes + the top-k pass), a few seconds per micro-batch against
+  ~30 s per optimizer step dominated by generation.
+- In real training OPSD at 4096 does not fit (OOM, above); D at 4096 started at 05:12 on GPUs 2-3.
