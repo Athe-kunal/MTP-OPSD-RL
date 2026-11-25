@@ -1,7 +1,7 @@
 import os
 import wandb
 
-from datasets import load_dataset
+from datasets import Dataset
 from transformers import AutoTokenizer, GenerationConfig
 
 from trl import (
@@ -15,6 +15,7 @@ from trl import (
 )
 from trl.experimental.gold import GOLDConfig
 from opsd_trainer import OPSDTrainer
+from envs import ENVS, load_envs
 from dataclasses import dataclass, field
 
 # Enable logging in a Hugging Face Space
@@ -53,6 +54,10 @@ class CustomScriptArguments(ScriptArguments):
             "help": "Float that penalizes new tokens based on whether they appear in the generated text so far. "
             "Values > 0 encourage the model to use new tokens, while values < 0 encourage the model to repeat tokens."
         },
+    )
+    env: str = field(
+        default="opsd_math",
+        metadata={"help": f"Training dataset (env registry name): one of {sorted(ENVS)}."},
     )
     reason_first: bool = field(
         default=False,
@@ -323,8 +328,10 @@ if __name__ == "__main__":
     # Add presence_penalty to training_args so it can be accessed in the trainer
     training_args.presence_penalty = script_args.presence_penalty
 
-    dataset = load_dataset("siyanzhao/Openthoughts_math_30k_opsd")
-    train_dataset = dataset["train"]
+    # Dataset: student / teacher conversations from the env registry (src/mtp_opsd_rl/envs)
+    envs = load_envs(script_args.env, "train")
+    train_dataset = Dataset.from_list([{"student_messages": e.init()[0], "teacher_messages": e.teacher_messages()} for e in envs])
+    print(f"DATASET: {script_args.env} ({len(train_dataset)} training examples)")
 
     _extra_ids = []
     for t in filter(None, (x.strip() for x in script_args.soft_kl_set_clip_extra.split(","))):

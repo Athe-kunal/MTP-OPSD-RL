@@ -12,11 +12,11 @@ import pathlib
 import sys
 
 import torch
-from datasets import load_dataset
 from transformers import AutoTokenizer
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from data_collator import SelfDistillationDataCollator  # noqa: E402
+from envs import load_envs  # noqa: E402
 
 p = argparse.ArgumentParser()
 p.add_argument("--model", default="Qwen/Qwen3-1.7B")
@@ -26,13 +26,14 @@ p.add_argument("--seed", type=int, default=0)
 p.add_argument("--out", default="outputs/bench_memory_once")
 p.add_argument("--natural", action="store_true", help="stop at EOS (natural lengths) instead of ignore_eos; completions right-padded")
 p.add_argument("--start", type=int, default=0, help="first dataset index")
+p.add_argument("--env", default="opsd_math", help="dataset (env registry name)")
 args = p.parse_args()
 
 tok = AutoTokenizer.from_pretrained(args.model, padding_side="left")
 collator = SelfDistillationDataCollator(tok, max_length=20000, reason_first=False,
                                         student_thinking=False, teacher_thinking=True)
-ds = load_dataset("siyanzhao/Openthoughts_math_30k_opsd", split="train")
-batch = collator([ds[i] for i in range(args.start, args.start + args.batch_size)])
+envs = load_envs(args.env, "train")[args.start: args.start + args.batch_size]
+batch = collator([{"student_messages": e.init()[0], "teacher_messages": e.teacher_messages()} for e in envs])
 
 from vllm import LLM, SamplingParams  # noqa: E402  (import after tokenizer work)
 

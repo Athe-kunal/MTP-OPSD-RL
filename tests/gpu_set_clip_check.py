@@ -13,9 +13,11 @@ import argparse
 ap = argparse.ArgumentParser(); ap.add_argument("n_seq", type=int, nargs="?", default=16)
 ap.add_argument("--groups", type=int, default=1, help="split the rollouts into this many disjoint groups")
 ap.add_argument("--adapter", default=None, help="LoRA checkpoint for the student; teacher = base (adapter disabled)")
+ap.add_argument("--rollouts", default="outputs/kl_proxy/rollouts_Qwen3-1.7B_B64_L4096_natural.pt",
+                help="rollouts saved by scripts/gen_once.py (any dataset: --env)")
 A = ap.parse_args()
 TAU, CLIP, N_SEQ = 1.1, 0.05, A.n_seq
-d = torch.load("outputs/kl_proxy/rollouts_Qwen3-1.7B_B64_L4096_natural.pt")
+d = torch.load(A.rollouts)
 tok = AutoTokenizer.from_pretrained(d["model"]); THINK = tok.convert_tokens_to_ids("<think>")
 m = AutoModelForCausalLM.from_pretrained(d["model"], dtype=torch.bfloat16, attn_implementation="flash_attention_2").cuda().eval()
 if A.adapter:

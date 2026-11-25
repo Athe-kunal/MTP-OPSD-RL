@@ -1,19 +1,21 @@
-"""Combined evaluation: AIME24 + AIME25 + HMMT25 (90 problems) in ONE vLLM call per model.
+"""Combined evaluation of a dataset's eval split (any env in envs/; default opsd_math = AIME24 + AIME25 + HMMT25)
+in ONE vLLM call per model.
 
-Same prompts, sampling and grading as eval/evaluate_math.py (its extract_boxed_answer / grade_answer
-are imported), but:
-  * all 90 problems x val_n samples go into a single llm.generate call, so long-generation tails of
-    one benchmark overlap with the others instead of leaving the GPU idle;
+Prompts and grading come from the dataset env (env.init / env.compute_reward / env.extract_answer); for opsd_math
+they equal the original eval/evaluate_math.py prompts and graders (tests/test_envs.py, tests/test_eval_parity.py).
+  * all problems x val_n samples go into a single llm.generate call, so long-generation tails of
+    one subset overlap with the others instead of leaving the GPU idle;
   * the LoRA adapter is served unmerged via vLLM LoRA (bf16 merging is lossy for small LoRA updates);
   * models run in parallel, one per GPU, each worker in its own process group (stopping the
     scheduler kills the worker AND its vLLM engine -- no orphaned GPU memory).
 
-Reports Avg@n / Pass@n / Maj@n per benchmark and over all 90, writes per-problem JSON and
+Reports Avg@n / Pass@n / Maj@n per subset and overall, writes per-problem JSON and
 tensorboard scalars (eval_<mode>/<bench>_avg@n at global_step = checkpoint step).
 
 Scheduler (from repo root):
   .venv/bin/python src/mtp_opsd_rl/eval/eval_combined.py --exp outputs/think_sweep \
       --runs opsd_think_len1024 softkl_think_len1024 --steps 100 --base --modes thinking --gpus 0 1 2 3
+Usually launched from a config: python -m mtp_opsd_rl.launch eval configs/exp/<exp>.yaml
 """
 import argparse
 import json
@@ -26,16 +28,13 @@ import sys
 import time
 from collections import Counter
 
-BENCHES = {  # name -> (hf id, split, problem key, answer key, id key)
-    "aime24": ("HuggingFaceH4/aime_2024", "train", "problem", "answer", "id"),
-    "aime25": ("yentinglin/aime_2025", "train", "problem", "answer", "problem_idx"),
-    "hmmt25": ("MathArena/hmmt_feb_2025", "train", "problem", "answer", "problem_idx"),
-}
 REPO = pathlib.Path(__file__).resolve().parents[3]
+PKG = pathlib.Path(__file__).resolve().parents[1]   # src/mtp_opsd_rl
 
 
-def summarize(items, val_n, benches):
-    """Avg/Pass/Maj@n etc. per benchmark and over all items."""
+def summarize(items, val_n, benches=None):
+    """Avg/Pass/Maj@n etc. per subset ("bench") and over all items."""
+    benches = benches or list(dict.fromkeys(it["bench"] for it in items))
     def summary(sel):
         n = len(sel)
         toks = [g["num_tokens"] for it in sel for g in it["generations"]]
@@ -58,8 +57,8 @@ def worker(a):
     from transformers import AutoTokenizer
     from vllm import LLM, SamplingParams
 
-    sys.path.insert(0, str(pathlib.Path(__file__).parent))
-    from evaluate_math import extract_boxed_answer, grade_answer
+    sys.path.insert(0, str(PKG))
+    from envs import load_envs
 
     out_json = pathlib.Path(a.out_json)
     tok = AutoTokenizer.from_pretrained(a.base_model)
@@ -79,20 +78,14 @@ def worker(a):
         from vllm.lora.request import LoRARequest
         lora_req = LoRARequest("adapter", 1, a.adapter)
 
-    # 2) all benchmarks -> one prompt list (optionally one data-parallel shard of it)
-    items = []
-    for bench in a.benches:
-        hf, split, pk, ak, ik = BENCHES[bench]
-        ds = load_dataset(hf, split=split)
-        for i, ex in enumerate(ds):
-            msg = [{"role": "user", "content": f"{ex[pk]}\n\nPlease reason step by step, and put your final answer within \\boxed{{}}."}]
-            prompt = tok.apply_chat_template(msg, tokenize=False, add_generation_prompt=True,
-                                             enable_thinking=(a.mode == "thinking"))
-            items.append({"bench": bench, "problem_id": ex.get(ik, i), "problem": ex[pk],
-                          "ground_truth": str(ex[ak]), "prompt": prompt})
+    # 2) the dataset's eval split -> one prompt list (optionally one data-parallel shard of it)
+    envs = load_envs(a.env, "eval")
     if a.num_shards > 1:
-        items = items[a.shard::a.num_shards]                     # data-parallel split across GPUs
-    print(f"[worker] {len(items)} problems x {a.val_n} samples, mode={a.mode}, shard {a.shard}/{a.num_shards}, model={model_path}", flush=True)
+        envs = envs[a.shard::a.num_shards]                       # data-parallel split across GPUs
+    items = [{"bench": e.subset, "problem_id": e.uid, "student_messages": e.init()[0],
+              "prompt": tok.apply_chat_template(e.init()[0], tokenize=False, add_generation_prompt=True,
+                                                enable_thinking=(a.mode == "thinking"))} for e in envs]
+    print(f"[worker] {a.env}: {len(items)} problems x {a.val_n} samples, mode={a.mode}, shard {a.shard}/{a.num_shards}, model={model_path}", flush=True)
 
     # 3) one vLLM call
     lora_kw = {"enable_lora": True, "max_lora_rank": 64, "max_loras": 1, "max_cpu_loras": 1} if lora_req else {}
@@ -105,22 +98,25 @@ def worker(a):
     outs = llm.generate([it["prompt"] for it in items], sp, lora_request=lora_req, use_tqdm=True)
     gen_min = (time.time() - t0) / 60
 
-    # 4) grade (identical to evaluate_math.py)
-    for it, o in zip(items, outs):
+    # 4) grade with the env (opsd_math: identical to evaluate_math.py)
+    for e, it, o in zip(envs, items, outs):
         gens = []
         for c in o.outputs:
-            pred = extract_boxed_answer(c.text)
-            gens.append({"predicted_answer": pred if pred else "[No boxed answer found]",
-                         "correct": bool(grade_answer(pred, it["ground_truth"])), "formatted": pred is not None,
+            pred = e.extract_answer(c.text)
+            gens.append({"predicted_answer": str(pred) if pred is not None else "[no answer found]", "_key": pred,
+                         "correct": e.compute_reward(c.text)[0] == 1.0, "formatted": pred is not None,
                          "num_tokens": len(c.token_ids), "finish_reason": c.finish_reason, "full_generation": c.text})
-        fp = [g["predicted_answer"] for g in gens if g["formatted"]]
+        votes = Counter(g["_key"] for g in gens if g["formatted"])
+        top = votes.most_common(1)[0][0] if votes else None
         it.update(generations=gens, num_correct=sum(g["correct"] for g in gens),
                   pass_at_n=any(g["correct"] for g in gens),
-                  majority_vote_correct=bool(fp) and bool(grade_answer(Counter(fp).most_common(1)[0][0], it["ground_truth"])))
+                  majority_vote_correct=bool(votes) and next(g["correct"] for g in gens if g["_key"] == top))
+        for g in gens:
+            del g["_key"]
         del it["prompt"]
 
-    metrics = summarize(items, a.val_n, a.benches)
-    res = {"run": a.run, "step": a.step, "mode": a.mode, "adapter": a.adapter, "base_model": a.base_model,
+    metrics = summarize(items, a.val_n)
+    res = {"env": a.env, "run": a.run, "step": a.step, "mode": a.mode, "adapter": a.adapter, "base_model": a.base_model,
            "val_n": a.val_n, "temperature": a.temperature, "top_p": top_p, "max_new_tokens": a.max_new_tokens,
            "generation_minutes": round(gen_min, 1), "shard": a.shard, "num_shards": a.num_shards, "metrics": metrics, "results": items}
     tmp = out_json.with_suffix(".tmp")
@@ -208,7 +204,7 @@ def scheduler(a):
         items = [it for r in rs for it in r["results"]]
         merged = {**{k: v for k, v in rs[0].items() if k not in ("results", "metrics", "shard")},
                   "num_shards": N, "generation_minutes": max(r["generation_minutes"] for r in rs),
-                  "metrics": summarize(items, a.val_n, a.benches), "results": items}
+                  "metrics": summarize(items, a.val_n), "results": items}
         final.write_text(json.dumps(merged, indent=1))
         logged.add(job_name(job))
         return True
@@ -230,7 +226,7 @@ def scheduler(a):
             cmd = [sys.executable, __file__, "--worker", "--out_json", str(res), "--run", run, "--step", str(step),
                    "--mode", mode, "--base_model", a.base_model, "--val_n", str(a.val_n), "--temperature", str(a.temperature),
                    "--max_new_tokens", str(a.max_new_tokens), "--gpu_mem", str(a.gpu_mem),
-                   "--seed", str(a.seed), "--benches", *a.benches, "--shard", str(k), "--num_shards", str(N)] \
+                   "--seed", str(a.seed), "--env", a.env, "--shard", str(k), "--num_shards", str(N)] \
                 + (["--adapter", str(ckpt)] if ckpt else []) + (["--top_p", str(a.top_p)] if a.top_p is not None else [])
             logf = open(res.with_suffix(".log"), "w")
             p = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True,
@@ -269,7 +265,7 @@ if __name__ == "__main__":
     p.add_argument("--no_tb", action="store_true", help="do not write tensorboard scalars (smoke tests)")
     # shared
     p.add_argument("--base_model", default="Qwen/Qwen3-1.7B")
-    p.add_argument("--benches", nargs="+", default=list(BENCHES))
+    p.add_argument("--env", default="opsd_math", help="dataset (envs registry name); its 'eval' split is evaluated")
     p.add_argument("--val_n", type=int, default=12)
     p.add_argument("--temperature", type=float, default=1.0)
     p.add_argument("--top_p", type=float, default=None, help="default: 0.95 thinking / 0.8 non-thinking (evaluate_math.py auto values)")

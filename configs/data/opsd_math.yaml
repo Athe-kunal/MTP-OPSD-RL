@@ -1,0 +1,3 @@
+# OpenThoughts math 30k -> AIME24 + AIME25 + HMMT25 (90 problems). Budget: the OPSD paper's 100 steps, constant LR.
+script:
+  env: opsd_math

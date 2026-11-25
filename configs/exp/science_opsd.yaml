@@ -1,0 +1,3 @@
+defaults: [data/sdft_science, method/opsd]
+run:
+  name: science_opsd

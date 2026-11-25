@@ -1,0 +1,6 @@
+# Soft-KL: exact forward-KL gradient from two cross-entropies (fp32), no clip.
+script:
+  jsd_token_clip: 0
+  soft_kl: true
+  soft_kl_fp32: true
+  soft_kl_log_kl: false

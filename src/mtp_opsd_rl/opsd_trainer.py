@@ -178,6 +178,10 @@ class OPSDTrainer(SFTTrainer):
             args.model_init_kwargs = args.model_init_kwargs or {}
             args.model_init_kwargs.setdefault("revision", self.model_revision)
 
+        # The collator builds and tokenizes the student/teacher prompts from the env conversations, so SFTTrainer's
+        # own dataset tokenization must not run (it expects a `messages`/`text` column). Same as TRL's GKDTrainer.
+        args.dataset_kwargs = {**(args.dataset_kwargs or {}), "skip_prepare_dataset": True}
+
         # Custom data collator for self-distillation
         if data_collator is None:
             data_collator = SelfDistillationDataCollator(
@@ -432,10 +436,7 @@ class OPSDTrainer(SFTTrainer):
 
     def _set_signature_columns_if_needed(self):
         super()._set_signature_columns_if_needed()
-        required_columns = [
-            "problem",
-            "solution",
-        ]
+        required_columns = ["student_messages", "teacher_messages"]  # built by the env (envs/), see opsd_train.py
         if self._signature_columns is None:
             self._signature_columns = required_columns
         else:

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SUPERSEDED by the config launcher: python -m mtp_opsd_rl.launch train configs/exp/<exp>.yaml (README.md).
+# Kept to document how the earlier runs were launched; tests/test_config.py checks the configs reproduce it exactly.
 # Paper reproduction (Self-Distilled Reasoner, Qwen3-1.7B recipe from run_opsd_1b.sh) on ONE GPU.
 # Paper: 4 GPUs x 4 per device x 2 accumulation = 32. Here: 1 GPU x 4 x 8 = 32 (same effective batch).
 # Paper LR schedule = linear decay over ~28k steps (30 epochs) -> still 99.6% of peak at step 100,

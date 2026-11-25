@@ -724,3 +724,56 @@ one forward + backward of the trainer's `compute_loss`, no vLLM; "loss adds" = p
 - The loss itself is ~1.8× slower than OPSD's (fp32 CE passes + the top-k pass), a few seconds per micro-batch against
   ~30 s per optimizer step dominated by generation.
 - In real training OPSD at 4096 does not fit (OOM, above); D at 4096 started at 05:12 on GPUs 2-3.
+
+**Result for D at 4096 completion tokens** (`softkl_nothink_lr5e-6_len4096_setclipT5`; trained 2.5 h on GPUs 2-3 at
+~62 GB/GPU, a length at which explicit OPSD runs out of memory; thinking eval, step 100, Avg@12):
+
+| Model | AIME24 | AIME25 | HMMT25 | **All 90** | pass@12 | mean tokens |
+|---|---|---|---|---|---|---|
+| base | 49.2 | 34.2 | 23.6 | **35.6** | 66 | — |
+| OPSD @1024 | 55.3 | 41.9 | 27.8 | **41.7** | 67 | 21.5k |
+| D @1024 | 55.8 | 40.8 | 29.4 | **42.0** | 67 | 21.7k |
+| **D @4096** | 55.3 | 41.7 | 30.6 | **42.5** | 72 | 21.9k |
+
+| Comparison (paired, 95% CI) | diff | 95% CI | better / worse |
+|---|---|---|---|
+| D@4096 − base | +6.9 * | [+3.2, +10.5] | 38 / 13 |
+| D@4096 − OPSD@1024 | +0.8 | [−1.9, +3.5] | 26 / 21 |
+| D@4096 − D@1024 | +0.5 | [−2.2, +3.1] | 25 / 21 |
+
+Training on 4× longer completions keeps the gain and is the best point estimate so far, but the improvement over
+1024 tokens is within eval noise (single seed). What it does show: with soft-KL + the candidate-set clip, the
+long-completion run OPSD cannot fit on this hardware trains stably and matches or exceeds OPSD.
+
+---
+
+## 7. Beyond math: SciKnowEval Chemistry (science) and ToolAlpaca (tool use)
+
+**Setup.** Both come from SDFT (Shenfeld et al. 2026, *Self-Distillation Enables Continual Learning*), the closest
+OPSD-style work with non-math data: the teacher is the same model shown a worked demonstration, the student sees the
+task only, so OPSD's trainer applies unchanged. Prompts, the teacher template and the graders follow SDFT's original
+code (`envs/sdft.py`, checked against verbatim copies in `tests/reference/`); graders read the text after `</think>`.
+Protocol as for math (non-thinking student in training, thinking-template teacher, thinking-mode eval, Avg@n with
+T=1.0 / top-p 0.95, paired CIs), budget = SDFT's 1 epoch at lr 2e-5 (cosine, 10% warmup), LoRA r64, batch 32.
+LiveCodeBench is deferred: it has no reference solutions and would need SDPO's feedback teacher.
+
+**Infrastructure** (README.md): datasets are envs (`src/mtp_opsd_rl/envs/`, nano-opd's `OPDEnvBase` interface),
+experiments are OmegaConf configs (`configs/`) launched with `python -m mtp_opsd_rl.launch train|eval <exp>.yaml`.
+Parity checks: math training batches are token-identical to the pre-refactor collator; the configs parse to exactly
+the trainer arguments of the earlier shell-launched runs (OPSD and D); regrading B's 1,080 stored math generations
+through the env path reproduces every correctness flag, majority vote and metric. 35/35 CPU tests pass; 2-step
+training + eval smoke runs pass on both new datasets.
+
+**Does the candidate-set clip still match OPSD's gradient on the new data?** `tests/gpu_set_clip_check.py` on 16 fresh
+student rollouts per dataset (base model, 1024 tokens), cosine with OPSD's explicit clipped gradient (o_proj + v_proj):
+
+| candidate set | science (all 16 / two halves) | tool use (all 16 / two halves) |
+|---|---|---|
+| student top-20 only | 0.27 | 0.10 |
+| B: student top-20 + `<think>` | 0.91 / 0.87–0.90 | **0.20** / 0.18–0.29 |
+| C: B + teacher top-5 | 0.995 / 0.990–0.995 | 0.999 / 0.998–1.000 |
+| **D: teacher top-5** | **0.992** / 0.981–0.989 | **0.987** / 0.971–0.999 |
+
+B, which matched OPSD on math, fails on tool use: the teacher's preferred tool-call tokens are often outside the
+student's own top-20. D (and C) carry over, so D is the method run on the new datasets. Configs:
+`configs/exp/{science,tooluse}_{opsd,softkl_clip_t5}.yaml`.

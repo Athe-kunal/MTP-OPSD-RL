@@ -1895,6 +1895,7 @@ dependencies = [
     { name = "flash-attn", marker = "python_full_version < '3.14'" },
     { name = "math-verify" },
     { name = "nvitop" },
+    { name = "omegaconf" },
     { name = "peft" },
     { name = "tensorboard" },
     { name = "torch" },
@@ -1917,6 +1918,7 @@ requires-dist = [
     { name = "flash-attn", url = "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu12torch2.8cxx11abiTRUE-cp313-cp313-linux_x86_64.whl" },
     { name = "math-verify", specifier = ">=0.9.0" },
     { name = "nvitop", specifier = ">=1.7.2" },
+    { name = "omegaconf", specifier = ">=2.4.0" },
     { name = "peft", specifier = "==0.17.1" },
     { name = "tensorboard", specifier = ">=2.21.0" },
     { name = "torch", specifier = "==2.8.0" },
@@ -2292,6 +2294,18 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/ff/6c/f336530c54bf30ed0e878b7838455a3a9ccdbf8eede12a78cd157140a366/nvitop-1.7.2.tar.gz", hash = "sha256:90b9d6dd3f61227acb2a8c9fdeb59f9a7c3cfa08196e0fe3bfd3877633cd4699", size = 224975, upload-time = "2026-10-26T04:41:02.089Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/19/bf/58080a8c4d0d517aeea6758187edfa59300f16e1fb55e7f78693fa05508f/nvitop-1.7.2-py3-none-any.whl", hash = "sha256:44206b26a8ed808d5f75be32dd37e83c69f80aef0570f8f804600926dea7881b", size = 209453, upload-time = "2026-10-26T04:41:00.02Z" },
+]
+
+[[package]]
+name = "omegaconf"
+version = "2.4.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pyyaml" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/cc/10/1cabf3188a4d9684a06568c7fd76f9536eede625733c8399cf1f5337b83e/omegaconf-2.4.0.tar.gz", hash = "sha256:7e219a70bea371da250285b9c01c7db027bc421722799c2cc4ff14bc4a2a753b", size = 3544508, upload-time = "2026-10-09T12:44:02.326Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/4f/bd/0d9f8247b0819385213d09564eda5c52d3673313c2414d51f72883ec24cd/omegaconf-2.4.0-py3-none-any.whl", hash = "sha256:f141a664c777582405e3cc6e0545ecc79429e79f844995b1a6e71c35946a025c", size = 254152, upload-time = "2026-10-09T12:43:59.764Z" },
 ]
 
 [[package]]

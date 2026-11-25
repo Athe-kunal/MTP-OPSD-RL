@@ -1,0 +1,5 @@
+# Reproduces run softkl_nothink_lr5e-6_len1024_setclipT5 (variant D). Report §6.6.
+defaults: [data/opsd_math, method/softkl_clip_t5]
+run:
+  name: softkl_nothink_lr5e-6_len1024_setclipT5
+  exp_dir: outputs/think_sweep

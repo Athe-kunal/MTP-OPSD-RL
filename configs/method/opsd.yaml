@@ -1,0 +1,3 @@
+# OPSD: explicit full-vocabulary forward KL with the per-vocabulary-entry clip (repo default 0.05).
+script:
+  jsd_token_clip: 0.05

@@ -1,0 +1,12 @@
+# ToolAlpaca (SDFT): 4,046 train / 97 eval tool calls. Budget: SDFT's 1 epoch at lr 2e-5, cosine, 10% warmup.
+script:
+  env: sdft_tooluse
+training:
+  max_steps: -1
+  num_train_epochs: 1
+  learning_rate: 2.0e-5
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.1
+eval:
+  val_n: 16
+  max_new_tokens: 16384

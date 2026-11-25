@@ -1,0 +1,3 @@
+# OPSD's explicit loss with the clip turned off (control; report §6.4).
+script:
+  jsd_token_clip: 0

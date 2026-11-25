@@ -1,0 +1,57 @@
+# Shared defaults for every run: Qwen3-1.7B + LoRA, the OPSD recipe (Self-Distilled Reasoner, run_opsd_1b.sh).
+# Sections `model`, `training`, `script` map 1:1 onto the trainer's argument dataclasses (trl ModelConfig, GOLDConfig,
+# CustomScriptArguments in opsd_train.py); `run` and `eval` are read by the launcher (src/mtp_opsd_rl/launch.py).
+run:
+  name: ???                    # run name: checkpoint dir, tensorboard dir, log file
+  exp_dir: outputs/${script.env}
+  gpus: [2, 3]                 # one process per GPU (DDP)
+  effective_batch: 32          # prompts per optimizer step = per_device_train_batch_size x len(gpus) x grad accumulation
+  port: 12960
+
+model:
+  model_name_or_path: Qwen/Qwen3-1.7B
+  torch_dtype: bfloat16
+  attn_implementation: flash_attention_2
+  use_peft: true
+  lora_r: 64
+  lora_alpha: 128
+  lora_target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+
+training:
+  learning_rate: 5.0e-6
+  lr_scheduler_type: constant
+  max_grad_norm: 0.1
+  per_device_train_batch_size: 4
+  gradient_checkpointing: true
+  max_steps: 100
+  max_completion_length: 1024
+  save_steps: 25
+  save_only_model: true
+  logging_steps: 1
+  max_length: 20000
+  beta: 0                      # forward KL(teacher || student)
+  use_vllm: true
+  vllm_mode: colocate
+  vllm_gpu_memory_utilization: 0.6
+  vllm_tensor_parallel_size: 1
+  temperature: 1.1
+  top_p: 0.95
+  top_k: 20
+  lmbda: 1
+  report_to: tensorboard
+
+script:
+  env: ???                     # dataset (envs registry name), set by configs/data/*.yaml
+  fixed_teacher: true
+  student_thinking: false      # paper recipe: non-thinking student, thinking-template teacher
+  packed_attention: true
+
+eval:                          # thinking-mode evaluation of saved checkpoints (eval/eval_combined.py)
+  mode: thinking
+  steps: [final]               # checkpoint steps; "final" = the last saved checkpoint
+  val_n: 12                    # samples per question (Avg@n)
+  temperature: 1.0
+  top_p: 0.95
+  max_new_tokens: 38912
+  gpus: ${run.gpus}
+  gpu_mem: 0.85

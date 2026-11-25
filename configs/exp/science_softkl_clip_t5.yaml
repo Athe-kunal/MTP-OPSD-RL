@@ -1,0 +1,3 @@
+defaults: [data/sdft_science, method/softkl_clip_t5]
+run:
+  name: science_softkl_clip_t5

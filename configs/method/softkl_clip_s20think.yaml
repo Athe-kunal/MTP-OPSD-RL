@@ -1,0 +1,9 @@
+# Variant B (report §6.6): soft-KL + OPSD's per-entry clip on the student's top-20 tokens + <think>.
+script:
+  jsd_token_clip: 0
+  soft_kl: true
+  soft_kl_fp32: true
+  soft_kl_log_kl: false
+  soft_kl_set_clip: 0.05
+  soft_kl_set_clip_k: 20
+  soft_kl_set_clip_extra: "<think>"

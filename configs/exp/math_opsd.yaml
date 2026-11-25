@@ -1,0 +1,5 @@
+# Reproduces outputs/think_sweep run opsd_nothink_len1024 (OPSD paper recipe, Qwen3-1.7B, 100 steps). Report §5.
+defaults: [data/opsd_math, method/opsd]
+run:
+  name: opsd_nothink_len1024
+  exp_dir: outputs/think_sweep
