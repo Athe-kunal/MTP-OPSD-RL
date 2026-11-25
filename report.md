@@ -777,3 +777,55 @@ student rollouts per dataset (base model, 1024 tokens), cosine with OPSD's expli
 B, which matched OPSD on math, fails on tool use: the teacher's preferred tool-call tokens are often outside the
 student's own top-20. D (and C) carry over, so D is the method run on the new datasets. Configs:
 `configs/exp/{science,tooluse}_{opsd,softkl_clip_t5}.yaml`.
+
+### 7.1 Science result (SciKnowEval Chemistry L-3): OPSD barely helps, D hurts
+
+Training: 1 epoch (84 steps), lr 2e-5 cosine, DDP on GPUs 2-3 (OPSD 24 min, D 31 min). Eval: 507 questions, Avg@8,
+thinking mode, 16k-token cap (`outputs/sdft_science/analysis.md`).
+
+| Model | strict (SDFT grader) | pass@8 / maj@8 | lenient grader* | answer found* | `<answer>` format | truncated | mean tokens |
+|---|---|---|---|---|---|---|---|
+| base | **40.7** | 73 / 43 | 40.4 | 98.9% | 99.3% | 0.7% | 2.8k |
+| OPSD | **41.4** | 73 / 47 | 43.3 | 97.5% | 93.3% | 0.2% | 2.1k |
+| D (soft-KL + clip on teacher top-5) | **35.3** | 77 / 46 | 37.5 | 91.7% | 86.2% | 3.9% | 2.4k |
+
+\* lenient = also accept a final `\boxed{X}`, a bolded letter or "Answer: X" after `</think>` (analysis only; the
+strict SDFT grader is the official number).
+
+| Comparison (paired, 95% CI) | diff | 95% CI | better / worse |
+|---|---|---|---|
+| OPSD − base | +0.7 | [−1.4, +2.9] | 165 / 159 |
+| D − base | −5.4 * | [−7.7, −3.0] | 154 / 213 |
+| D − OPSD | −6.1 * | [−8.1, −4.1] | 131 / 207 |
+
+- **OPSD's math gain does not carry over at this budget:** +0.7 (n.s.) strict, +2.9 lenient. Accuracy on answers that
+  are well-formatted rises (41.0 → 44.4) but format adherence drops (99.3% → 93.3%).
+- **D is worse than both**, strictly and leniently. Part is format (answers in `\boxed{}` / markdown instead of
+  `<answer>`), part is degenerate or truncated answers (8.3% with no parsable answer vs 2.5% for OPSD).
+- **Not a gradient mismatch we can see:** D's gradient matches OPSD's at cosine 0.992 on the base model and still 0.987
+  (norm 1.06×) at D's final checkpoint (`tests/gpu_set_clip_check.py --adapter …/checkpoint-84`, 16 rollouts, o_proj +
+  v_proj). The clip binds on far more tokens than on math (53-74% vs 22-41%), so the run is dominated by the clipped
+  entries. Cause not yet identified; candidate checks: gradient match over all LoRA modules and on D's own on-policy
+  rollouts, C (cos 0.995), and the math learning rate (5e-6 instead of SDFT's 2e-5).
+
+**Fuller gradient check (supersedes the o_proj/v_proj-only numbers above for science).** Earlier checks (§6.6, §7)
+measured full o_proj + v_proj weights only, on base-model (step-0) rollouts, against an fp32 OPSD reference; those
+shortcuts were not stated at the time. This check removes them:
+- parameters: all LoRA A/B matrices of D's final checkpoint (7 modules × 28 layers), i.e. what training updates;
+- data: 32 on-policy rollouts of D's final checkpoint (training sampler T=1.1, top-p 0.95, top-k 20; non-thinking
+  student prompt; train prompts 1000-1031; ≤1024 tokens); teacher = base model, thinking template, as in training;
+- references: OPSD's clipped loss in fp32, and as its trainer computes it (bf16 logits);
+- remaining assumptions: unpacked per-sequence forward (training is packed), per-sequence length normalization
+  (training: per micro-batch of 4), one snapshot (no accumulation over the 84 AdamW steps).
+
+| (all 32 / range over 4 groups of 8) | cos vs OPSD fp32 | cos vs OPSD as trained (bf16) | norm vs ref |
+|---|---|---|---|
+| D (teacher top-5) | 0.990 / 0.994–0.995 | 0.975 / 0.955–0.981 | 0.98–1.04× |
+| C (+ student top-20) | 0.996 | 0.979 | 0.99–1.03× |
+| OPSD bf16 vs OPSD fp32 | 0.982 / 0.959–0.985 | — | 0.97× |
+| B (student top-20 + `<think>`) | 0.05 | 0.05 | 9.3× |
+
+D is as close to OPSD-as-trained as OPSD's fp32 and bf16 versions are to each other, so at any single step D takes
+essentially OPSD's update on science too. The 6-point gap therefore builds up over the trajectory (different on-policy
+rollouts, AdamW at lr 2e-5 over 84 steps); it is not a per-step approximation error. Tool: `tests/gpu_set_clip_check.py
+--params lora --adapter <ckpt> --rollouts <on-policy rollouts>` (rollouts from `scripts/gen_once.py --adapter`).

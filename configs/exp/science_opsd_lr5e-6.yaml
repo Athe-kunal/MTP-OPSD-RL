@@ -1,0 +1,6 @@
+# Same as science_opsd, at the math learning rate 5e-6 (instead of SDFT's 2e-5); report §7.1.
+defaults: [data/sdft_science, method/opsd]
+run:
+  name: science_opsd_lr5e-6
+training:
+  learning_rate: 5.0e-6
