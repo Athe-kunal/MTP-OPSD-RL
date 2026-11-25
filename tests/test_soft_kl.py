@@ -209,3 +209,19 @@ def test_set_clip_small_set_matches_restricted_formula_and_extra_ids():
     g_ref = (g_logit * valid) @ W / valid.sum()
     g_new = grad_hs(soft_kl_loss(W, h_s2, h_t2, labels, set_clip_k=k, set_clip=c, set_clip_extra_ids=extra), h_s2)
     assert torch.allclose(g_new, g_ref, atol=1e-9)
+
+
+def test_set_clip_teacher_only_candidates():
+    W, h_s, h_t, labels = make(12)
+    h_s2 = (h_s * 2).detach().requires_grad_(); h_t2 = h_t * 2
+    c, kt = 0.05, 4
+    lp = F.log_softmax(h_s2 @ W.T, -1).detach(); lq = F.log_softmax(h_t2 @ W.T, -1)
+    p, q = lp.exp(), lq.exp()
+    K = torch.zeros_like(p, dtype=torch.bool)
+    K.scatter_(-1, lq.topk(kt, -1).indices, True); K.scatter_(-1, labels.clamp(min=0)[:, None], True)
+    C = (q * (lq - lp) > c) & K
+    g_logit = (p - q) + q * C - (q * C).sum(-1, keepdim=True) * p
+    valid = (labels != -100)[:, None]
+    g_ref = (g_logit * valid) @ W / valid.sum()
+    g_new = grad_hs(soft_kl_loss(W, h_s2, h_t2, labels, set_clip_k=0, set_clip_teacher_k=kt, set_clip=c), h_s2)
+    assert torch.allclose(g_new, g_ref, atol=1e-9)

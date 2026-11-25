@@ -205,12 +205,15 @@ def soft_kl_loss(W, h_s, h_t, labels, token_clip=None, compute_kl=False, stats=N
     # but backward sends  -(grad w.r.t. h_t_aug)  into h_s.
     h_t_aug = h_t + (h_s.detach() - h_s)
 
-    if set_clip_k:
+    if set_clip_k or set_clip_teacher_k:
         ce_s = ce_per_token(W, h_s, labels)
         ce_t = ce_per_token(W, h_t_aug, labels)
-        cand = topk_ids(W, h_s.detach(), set_clip_k)
+        parts = []
+        if set_clip_k:
+            parts.append(topk_ids(W, h_s.detach(), set_clip_k))
         if set_clip_teacher_k:
-            cand = torch.cat([cand, topk_ids(W, h_t, set_clip_teacher_k)], -1)
+            parts.append(topk_ids(W, h_t, set_clip_teacher_k))
+        cand = torch.cat(parts, -1)
         if set_clip_extra_ids:
             extra = torch.as_tensor(set_clip_extra_ids, device=cand.device, dtype=cand.dtype)
             cand = torch.cat([cand, extra.expand(cand.shape[0], -1)], -1)

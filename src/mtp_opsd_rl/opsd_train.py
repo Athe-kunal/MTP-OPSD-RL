@@ -143,6 +143,9 @@ class CustomScriptArguments(ScriptArguments):
                           "(+ sampled token + --soft_kl_set_clip_extra). 0 = off."},
     )
     soft_kl_set_clip: float = field(default=0.05, metadata={"help": "Clip value for --soft_kl_set_clip_k (OPSD: 0.05)."})
+    soft_kl_set_clip_teacher_k: int = field(
+        default=0, metadata={"help": "Also add the teacher's top-k tokens to the clip candidate set (no-grad teacher pass)."}
+    )
     soft_kl_set_clip_extra: str = field(
         default="",
         metadata={"help": "Comma-separated tokens always added to the clip candidate set, e.g. '<think>'."},
@@ -329,9 +332,9 @@ if __name__ == "__main__":
         if i is None or i == tokenizer.unk_token_id:
             raise ValueError(f"--soft_kl_set_clip_extra: unknown token {t!r}")
         _extra_ids.append(i)
-    if script_args.soft_kl_set_clip_k:
+    if script_args.soft_kl_set_clip_k or script_args.soft_kl_set_clip_teacher_k:
         print(f"SET-CLIP: per-entry clip {script_args.soft_kl_set_clip} on student top-{script_args.soft_kl_set_clip_k}"
-              f" + sampled token + extra ids {_extra_ids}")
+              f" + sampled token + extra ids {_extra_ids} + teacher top-{script_args.soft_kl_set_clip_teacher_k}")
     trainer = OPSDTrainer(
         model=model_args.model_name_or_path,
         args=training_args,
@@ -360,6 +363,7 @@ if __name__ == "__main__":
         soft_kl_set_clip_k=script_args.soft_kl_set_clip_k or None,
         soft_kl_set_clip=script_args.soft_kl_set_clip,
         soft_kl_set_clip_extra_ids=_extra_ids or None,
+        soft_kl_set_clip_teacher_k=script_args.soft_kl_set_clip_teacher_k,
     )
 
     if training_args.eval_strategy != "no":

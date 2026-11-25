@@ -589,6 +589,35 @@ student rank 211, or "y" (q = 0.46) at rank 105. These are exactly the entries t
 gradients. Adding the teacher's top-5 (C) covers them. (The §6.5 screen reported 0.990 for student top-20 because it
 summed tokens without per-sequence normalization, which down-weights short sequences such as the worst one here.)
 
-**Training B** (`softkl_nothink_lr5e-6_len1024_setclip20think`, paper recipe, DDP on GPUs 2-3): 29 s/step,
-~60 GB per GPU; the clip binds on 27.6% of tokens (screen: 28%), grad norm 0.12 at step 1 (plain soft-KL ≈ 0.36).
-Eval pending.
+**Robustness of the check: more data, and a trained student.** The 64 saved rollouts are 64 different training
+problems, one student rollout each. Split into 4 disjoint groups of 16, and repeated with B's step-50 checkpoint as the
+student (teacher = base; same step-0 rollouts, so slightly off-policy for that checkpoint):
+
+| candidate set | step 0, all 64 | step 0, groups of 16 | step 50, all 64 | step 50, groups of 16 |
+|---|---|---|---|---|
+| student top-20 | 0.665 | 0.57–0.74 | −0.04 | −0.04–0.12 |
+| B: student top-20 + `<think>` | 0.984 | 0.949–0.989 | **0.810** | 0.67–0.90 |
+| C: B + teacher top-5 | 0.999 | 0.996–0.999 | **0.999** | 0.996–0.999 |
+| D: teacher top-5 only | 0.996 | 0.986–0.996 | **0.996** | 0.993–0.996 |
+
+16 rollouts were enough for C and D (groups agree to ~0.01); B varies more. As the student trains, more clipped
+entries fall outside its own top-20 (B degrades to 0.81), while they stay in the teacher's top-5 (C, D unchanged, and
+their gradient norm now matches OPSD's: 0.99–1.00×). Prediction: if the clip is what matters, C and D land near OPSD and
+B in between.
+
+**Training runs** (paper recipe: non-thinking student, 1024 tokens, lr 5e-6, 100 steps, DDP on GPUs 2-3; trained
+back to back, then both evaluated in thinking mode on AIME24/25 + HMMT25, Avg@12):
+
+| run | candidate set | gradient match (real-model check) | status |
+|---|---|---|---|
+| **B** `softkl_nothink_lr5e-6_len1024_setclip20think` | student top-20 + sampled token + `<think>` | cos 0.959, norm 1.35× | training: 29 s/step, ~60 GB/GPU, clip binds on 27.6% of tokens (screen: 28%), grad norm 0.12 at step 1 (plain soft-KL ≈ 0.36) |
+| **C** `softkl_nothink_lr5e-6_len1024_setclip20think_t5` | B + teacher top-5 (`SETCLIP_TEACHER_K=5`) | cos 0.9987, norm 1.06× | queued after B |
+| **D** `softkl_nothink_lr5e-6_len1024_setclipT5` | teacher top-5 + sampled token only (`SETCLIP_K=0 SETCLIP_TEACHER_K=5`) | cos 0.9937, norm 1.20× | queued after C |
+
+What the pair tests: C is a near-exact reproduction of OPSD's gradient at soft-KL memory (it adds one no-grad pass
+over the teacher's logits for the top-5 indices; no KL computed, nothing vocabulary-sized kept for backward), so it
+should land near OPSD's 41.7 if the clip is what matters. B is the cheaper version (no teacher logits at all) and shows
+whether a 0.96 gradient match is enough. D is the leanest exact-ish version: the clipped entries sit at the top of
+the teacher's ranking (teacher top-1 / 5 / 20 cover 0.93 / 0.997 / 1.000 in the screen), while in the student's
+ranking they are spread out (ranks 21-211 seen), so the student list in C is mostly redundant. `<think>` needs no
+special case in D: at the first position it is the teacher's top-1. Results to be added when all three evals finish.
