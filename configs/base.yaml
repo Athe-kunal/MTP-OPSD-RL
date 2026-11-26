@@ -55,3 +55,4 @@ eval:                          # thinking-mode evaluation of saved checkpoints (
   max_new_tokens: 38912
   gpus: ${run.gpus}
   gpu_mem: 0.85
+  out_name: eval               # results go to <exp_dir>/<out_name>/

@@ -1,0 +1,8 @@
+# Variant N on math (report §7.5): soft-KL + exact clip on the teacher nucleus (eps 0.01), OPSD paper recipe as the
+# other math runs (lr 5e-6 constant, 100 steps, 1024 tokens). Results next to them in outputs/think_sweep/eval_combined.
+defaults: [data/opsd_math, method/softkl_clip_nucleus]
+run:
+  name: softkl_nothink_lr5e-6_len1024_nucleus0.01
+  exp_dir: outputs/think_sweep
+eval:
+  out_name: eval_combined

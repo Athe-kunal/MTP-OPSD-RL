@@ -8,7 +8,7 @@ train: one accelerate (DDP) process per GPU in `run.gpus`, gradient accumulation
        <exp_dir>/ckpt/<name>/ (LoRA checkpoints), <exp_dir>/tb/<name>/, <exp_dir>/logs/<name>.log and the resolved
        config <exp_dir>/configs/<name>.yaml.
 eval:  thinking-mode evaluation of the run's checkpoints on the dataset's eval split (eval/eval_combined.py),
-       sharded over `eval.gpus`; results in <exp_dir>/eval/. --base also evaluates the base model.
+       sharded over `eval.gpus`; results in <exp_dir>/<eval.out_name>/. --base also evaluates the base model.
 """
 from __future__ import annotations
 
@@ -60,7 +60,7 @@ def eval_command(cfg, base: bool) -> list[str]:
                 raise FileNotFoundError(f"no checkpoints in {ckpt / cfg.run.name}")
             s = saved[-1]
         steps.append(str(s))
-    return [PYTHON, "-W", "ignore", str(PKG / "eval" / "eval_combined.py"), "--exp", str(exp), "--out_name", "eval",
+    return [PYTHON, "-W", "ignore", str(PKG / "eval" / "eval_combined.py"), "--exp", str(exp), "--out_name", e.out_name,
             "--env", cfg.script.env, "--runs", cfg.run.name, "--steps", *steps, "--modes", e.mode,
             "--base_model", cfg.model.model_name_or_path, "--val_n", str(e.val_n), "--temperature", str(e.temperature),
             "--top_p", str(e.top_p), "--max_new_tokens", str(e.max_new_tokens), "--gpu_mem", str(e.gpu_mem),

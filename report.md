@@ -905,3 +905,44 @@ Tool: `tests/gpu_candidate_sweep.py`; results `outputs/candidate_sweep/<env>.{md
 - ε = 0.1 / 0.05 are not enough (tool use cosine 0.29 / 0.59): the guarantee only becomes useful at small ε.
 - Cost note for an implementation: the candidate count is variable (mean ≤ 8, long tail), so the gather must be ragged
   (flattened token-candidate pairs) rather than a padded [tokens, 256, d] block (~8.6 GB fp32 per micro-batch).
+
+### 7.4 Science with the nucleus candidate set (ε = 0.01), lr 5e-6
+
+Method `configs/method/softkl_clip_nucleus.yaml` (`--soft_kl_set_clip_teacher_eps 0.01 --soft_kl_set_clip_cap 256`):
+soft-KL + OPSD's per-entry clip applied exactly on the teacher's nucleus + the sampled token. Implementation
+(`soft_kl.set_clip_correction`): candidates are ragged (token, id) pairs scored without grad in chunks; only clipped
+entries get a gradient path. CPU tests: equals the restricted formula (fp64) and respects the 2ε bound. Training
+identical to the other lr 5e-6 science runs (1 epoch, cosine, 10% warmup, batch 32): 25 min, 13.6 s/step,
+~9.2 candidates per token, clip binding on ~51% of tokens.
+
+| Model (lr 5e-6) | Avg@8 | pass@8 / maj@8 | mean tokens | truncated |
+|---|---|---|---|---|
+| base | **40.7** | 73 / 43 | 2.8k | 0.7% |
+| OPSD | **41.2** | 72 / 44 | 3.5k | 0.3% |
+| D (teacher top-5) | **39.8** | 69 / 43 | 3.6k | 0.4% |
+| **N (teacher nucleus 0.01)** | **40.9** | 74 / 42 | 3.5k | 0.5% |
+
+| Comparison (paired, 95% CI) | diff | 95% CI | better / worse |
+|---|---|---|---|
+| N − base | +0.2 | [−1.5, +1.8] | 138 / 146 |
+| **N − OPSD** | **−0.3** | [−1.8, +1.2] | 144 / 146 |
+| D − OPSD | −1.4 | [−2.9, +0.1] | 125 / 159 |
+| N − D | +1.1 | [−0.4, +2.6] | 164 / 123 |
+
+**Gradient match on the trained N checkpoint** (all LoRA parameters, 32 on-policy rollouts of that checkpoint, training
+sampler, unpacked forward, per-sequence normalization, one snapshot): N vs OPSD fp32 **0.9998** (groups 0.999-1.000),
+norm **1.00×**; vs OPSD as trained (bf16) 0.993, equal to OPSD fp32 vs bf16 (0.993). D on the same data: 0.994, norm 1.06×.
+The nucleus match does not drift with training.
+
+**Loss memory** (fixed batch of 4, §1 harness; `outputs/bench_memory_once/results_nucleus.json`):
+
+| completion tokens | explicit OPSD | soft-KL | D (top-5) | **N (nucleus)** | loss time OPSD / N |
+|---|---|---|---|---|---|
+| 1024 | 12.1 GB | 3.5 GB | 3.6 GB | **3.6 GB** | 1.1 / 2.0 s |
+| 2048 | 24.2 GB | 4.1 GB | 4.1 GB | **4.1 GB** | 2.0 / 3.9 s |
+| 4096 | 48.3 GB | 5.5 GB | 5.5 GB | **5.5 GB** | 4.3 / 7.6 s |
+
+**Reading.** N reproduces OPSD on science in every way we can measure: gradient (cos 0.9998, norm 1.00, stable through
+training), accuracy (−0.3, CI [−1.8, +1.2], vs D's −1.4), length (3.5k = OPSD's) and truncation, at soft-KL's memory
+(8.7× below OPSD at 4096). It does not *help* on science because OPSD itself does not (+0.5 n.s.); N is a faithful,
+memory-light OPSD, not a better objective. Single training run per cell.
