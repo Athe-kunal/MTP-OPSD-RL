@@ -225,3 +225,44 @@ def test_set_clip_teacher_only_candidates():
     g_ref = (g_logit * valid) @ W / valid.sum()
     g_new = grad_hs(soft_kl_loss(W, h_s2, h_t2, labels, set_clip_k=0, set_clip_teacher_k=kt, set_clip=c), h_s2)
     assert torch.allclose(g_new, g_ref, atol=1e-9)
+
+
+def _restricted_clip_grad(h_s2, h_t2, W, labels, K, c):
+    lp = F.log_softmax(h_s2 @ W.T, -1).detach(); lq = F.log_softmax(h_t2 @ W.T, -1)
+    p, q = lp.exp(), lq.exp()
+    C = (q * (lq - lp) > c) & K
+    g_logit = (p - q) + q * C - (q * C).sum(-1, keepdim=True) * p
+    valid = (labels != -100)[:, None]
+    return (g_logit * valid) @ W / valid.sum(), (p, q, lp, lq, valid)
+
+
+def test_set_clip_teacher_nucleus_matches_restricted_formula():
+    W, h_s, h_t, labels = make(13)
+    h_s2 = (h_s * 2).detach().requires_grad_(); h_t2 = h_t * 2
+    c, eps = 0.05, 0.1
+    q = F.softmax(h_t2 @ W.T, -1)
+    sq, si = q.sort(-1, descending=True)
+    take = (sq.cumsum(-1) - sq) < 1 - eps                     # smallest prefix with mass >= 1 - eps
+    K = torch.zeros_like(q, dtype=torch.bool).scatter_(-1, si, take)
+    K.scatter_(-1, labels.clamp(min=0)[:, None], True)
+    assert 1 < K.sum(-1).float().mean() < V / 2
+    g_ref, _ = _restricted_clip_grad(h_s2, h_t2, W, labels, K, c)
+    g_new = grad_hs(soft_kl_loss(W, h_s2, h_t2, labels, set_clip=c, set_clip_teacher_eps=eps, set_clip_cap=V), h_s2)
+    assert torch.allclose(g_new, g_ref, atol=1e-9)
+
+
+def test_set_clip_nucleus_error_within_bound():
+    """Per-token logit-space error of the nucleus clip vs the exact clip is <= 2 * eps (L1)."""
+    W, h_s, h_t, labels = make(14)
+    h_s2 = (h_s * 3).detach(); h_t2 = h_t * 3
+    c = 0.05
+    lp = F.log_softmax(h_s2 @ W.T, -1); lq = F.log_softmax(h_t2 @ W.T, -1)
+    p, q = lp.exp(), lq.exp()
+    C = q * (lq - lp) > c
+    exact = (p - q) + q * C - (q * C).sum(-1, keepdim=True) * p
+    for eps in (0.2, 0.05, 0.01):
+        sq, si = q.sort(-1, descending=True)
+        K = torch.zeros_like(C).scatter_(-1, si, (sq.cumsum(-1) - sq) < 1 - eps)
+        CK = C & K
+        approx = (p - q) + q * CK - (q * CK).sum(-1, keepdim=True) * p
+        assert torch.all((approx - exact).abs().sum(-1) <= 2 * eps + 1e-12)

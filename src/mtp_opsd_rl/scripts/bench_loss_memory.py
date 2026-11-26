@@ -29,7 +29,7 @@ p = argparse.ArgumentParser()
 p.add_argument("--rollouts", required=True)
 p.add_argument("--lengths", type=int, nargs="+", default=[1024, 2048, 4096])
 p.add_argument("--methods", nargs="+", default=["explicit", "soft_kl"],
-               help="explicit | soft_kl | soft_kl_fp32 | soft_kl_fp32_B | soft_kl_fp32_D")
+               help="explicit | soft_kl | soft_kl_fp32 | soft_kl_fp32_B | soft_kl_fp32_D | soft_kl_fp32_N (nucleus 0.01)")
 p.add_argument("--reps", type=int, default=3, help="timed repetitions per config (after 1 warm-up)")
 p.add_argument("--jsd_token_clip", type=float, default=0.05)
 p.add_argument("--out", default="outputs/bench_memory_once/results.json")
@@ -64,6 +64,7 @@ def make_stub(method):
         soft_kl_set_clip_k=20 if method.endswith("_B") else None,
         soft_kl_set_clip_extra_ids=[tok.convert_tokens_to_ids("<think>")] if method.endswith("_B") else None,
         soft_kl_set_clip_teacher_k=5 if method.endswith("_D") else 0,
+        soft_kl_set_clip_teacher_eps=0.01 if method.endswith("_N") else 0.0, soft_kl_set_clip_cap=256,
         soft_kl_set_clip=0.05,
         beta=0.0, temperature=1.1, top_k_loss=None, use_thinking_machines_loss=False,
         jsd_token_clip=args.jsd_token_clip, use_ema_teacher=False, fixed_teacher=True,

@@ -829,3 +829,79 @@ D is as close to OPSD-as-trained as OPSD's fp32 and bf16 versions are to each ot
 essentially OPSD's update on science too. The 6-point gap therefore builds up over the trajectory (different on-policy
 rollouts, AdamW at lr 2e-5 over 84 steps); it is not a per-step approximation error. Tool: `tests/gpu_set_clip_check.py
 --params lora --adapter <ckpt> --rollouts <on-policy rollouts>` (rollouts from `scripts/gen_once.py --adapter`).
+
+### 7.2 Science at the math learning rate (5e-6)
+
+Same runs as §7.1 (1 epoch, cosine, 10% warmup, batch 32, LoRA r64), only lr 5e-6 instead of SDFT's 2e-5.
+Eval: 507 questions, Avg@8, thinking, 16k cap (`outputs/sdft_science/analysis_lr5e-6.md`).
+
+| Model | lr | Avg@8 | pass@8 / maj@8 | mean tokens | truncated |
+|---|---|---|---|---|---|
+| base | — | **40.7** | 73 / 43 | 2.8k | 0.7% |
+| OPSD | 2e-5 | **41.4** | 73 / 47 | 2.1k | 0.2% |
+| D | 2e-5 | **35.3** | 77 / 46 | 2.4k | 3.9% |
+| OPSD | 5e-6 | **41.2** | 72 / 44 | 3.5k | 0.3% |
+| D | 5e-6 | **39.8** | 69 / 43 | 3.6k | 0.4% |
+
+| Comparison (paired, 95% CI) | diff | 95% CI | better / worse |
+|---|---|---|---|
+| OPSD@5e-6 − base | +0.5 | [−1.1, +2.0] | 135 / 131 |
+| D@5e-6 − base | −0.9 | [−2.6, +0.7] | 130 / 158 |
+| **D@5e-6 − OPSD@5e-6** | **−1.4** | [−2.9, +0.1] | 125 / 159 |
+| D@5e-6 − D@2e-5 | +4.4 * | [+2.2, +6.7] | 189 / 142 |
+| OPSD@5e-6 − OPSD@2e-5 | −0.2 | [−2.1, +1.6] | 153 / 153 |
+
+Gradient check on D@5e-6's final checkpoint (same method and assumptions as §7.1: all LoRA parameters, 32 on-policy
+rollouts of that checkpoint, unpacked per-sequence forward, per-sequence normalization, one snapshot):
+D vs OPSD fp32 **0.996**, vs OPSD as trained (bf16) **0.982**, norm 1.01-1.03×; for scale, OPSD fp32 vs bf16 0.988.
+
+**Reading.**
+- The learning rate was the main amplifier of D's gap: at 5e-6 D recovers +4.4 points and the gap to OPSD shrinks from
+  −6.1 * to −1.4 (CI just includes 0). The per-step gradient match is the same at both learning rates (≈0.99 vs fp32),
+  so at 2e-5 small per-step differences compounded over the trajectory; at 5e-6 they mostly do not.
+- **OPSD itself does not help on science** at either learning rate (+0.7, +0.5; both n.s.), unlike math (+6.0).
+- Lengths: at 5e-6 both models reason *longer* than base (3.5-3.6k vs 2.8k tokens), at 2e-5 shorter (2.1-2.4k).
+- Single training run per cell; the D-OPSD difference at 5e-6 is borderline.
+
+### 7.3 Choosing the candidate set with a guarantee: teacher nucleus vs fixed top-5
+
+**Rule.** Exact clipped gradient (w.r.t. tempered student logits): `g = (p − q) + (q_C − Q_C·p)`. With candidates K the
+error is `q_{C∖K} − Q_{C∖K}·p`, whose L1 norm is ≤ `2·Q_{C∖K}` ≤ `2·(1 − q(K))`. Taking K = the teacher's nucleus
+(smallest top set with mass ≥ 1 − ε) bounds the per-token error by 2ε on any dataset; fixed top-k has no such bound.
+Every rule also contains the sampled token (as in the implementation).
+
+**Setup (agreed before running).** Per dataset 128 step-0 rollouts (training prompts 0-127, training sampler
+T=1.1 / top-p 0.95 / top-k 20, non-thinking student, ≤1024 tokens); base model + fresh LoRA initialized as in training
+(r64, α128, 7 modules, seed 0; B = 0 so only B gets gradient), eval mode (dropout off; training uses 0.05), teacher =
+adapter disabled; fp32 OPSD reference; gradients on all LoRA parameters, loss normalized per micro-batch of 4 rollouts;
+unpacked per-sequence forward; nucleus capped at 256 tokens. Not covered: trained checkpoints / drift during training.
+Tool: `tests/gpu_candidate_sweep.py`; results `outputs/candidate_sweep/<env>.{md,json}`.
+
+| dataset (clip binds on) | rule | set size mean / p99 | binding tokens fully captured | rel. L2 error (logit space) | max per-token L1 error (bound) | LoRA-grad cos (groups) | norm vs OPSD |
+|---|---|---|---|---|---|---|---|
+| math (28%) | nucleus ε=0.1 | 1.9 / 12 | 69% | 27% | 0.20 (0.2) | 0.990 | 1.56× |
+| | nucleus ε=0.05 | 2.4 / 22 | 85% | 11% | 0.10 (0.1) | 0.998 | 1.19× |
+| | **nucleus ε=0.01** | **5.8 / 96** | **99.3%** | **0.6%** | **0.020 (0.02)** | **1.000 (1.000)** | **1.004×** |
+| | D: top-5 | 5.0 / 6 | 90% | 15% | 0.69 (—) | 0.998 (0.997-0.998) | 1.17× |
+| science (48%) | nucleus ε=0.1 | 2.8 / 16 | 46% | 44% | 0.20 | 0.984 | 2.28× |
+| | nucleus ε=0.05 | 3.9 / 31 | 66% | 19% | 0.10 | 0.994 | 1.50× |
+| | **nucleus ε=0.01** | **8.0 / 176** | **97.0%** | **1.7%** | **0.020** | **1.000 (1.000)** | **1.018×** |
+| | D: top-5 | 5.0 / 6 | 78% | 37% | 0.72 | 0.997 (0.994-0.995) | **1.63×** |
+| tool use (27%) | nucleus ε=0.1 | 1.5 / 4 | 76% | 37% | 0.20 | 0.287 | 3.27× |
+| | nucleus ε=0.05 | 1.6 / 6 | 84% | 16% | 0.10 | 0.587 | 1.63× |
+| | **nucleus ε=0.01** | **2.2 / 11** | **98.1%** | **1.4%** | **0.020** | **0.998 (0.999)** | **1.004×** |
+| | D: top-5 | 5.0 / 6 | 97% | 14% | 0.63 | **0.946** (0.93-0.99) | 1.08× |
+
+(The nucleus hit the 256 cap on ≤0.8% of tokens; 0 bound violations in ~135k tokens.)
+
+**Reading.**
+- **Nucleus ε = 0.01 reproduces OPSD's clipped gradient on all three datasets** (LoRA cosine 0.998-1.000, norm
+  1.004-1.018×, 0.6-1.7% logit-space error), with on average 2-8 candidates per token: fewer than top-5 on math and
+  tool use, a few more on science, where the teacher is flatter (p99 176).
+- **Fixed top-5 is dataset-dependent:** fine in direction on math/science, weaker on tool use (cos 0.946), and it
+  overshoots the gradient norm by 1.63× on science, where it misses clipped entries on 22% of binding tokens (single
+  tokens with L1 error up to 0.72, against a 0.02 bound for the nucleus). That is a plausible contributor to D's
+  science degradation at lr 2e-5 (§7.1-7.2), though not proven.
+- ε = 0.1 / 0.05 are not enough (tool use cosine 0.29 / 0.59): the guarantee only becomes useful at small ε.
+- Cost note for an implementation: the candidate count is variable (mean ≤ 8, long tail), so the gather must be ragged
+  (flattened token-candidate pairs) rather than a padded [tokens, 256, d] block (~8.6 GB fp32 per micro-batch).

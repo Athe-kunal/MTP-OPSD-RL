@@ -49,7 +49,7 @@ def flat(gs):
     return torch.cat([g.float().flatten() for g in gs])
 
 
-KEYS = ["ref", "ref_bf16", "B", "noextra", "C", "D"]
+KEYS = ["ref", "ref_bf16", "B", "noextra", "C", "D", "N"]
 acc = [{k: 0 for k in KEYS} for _ in range(A.groups)]
 for i in range(N_SEQ):
     c = d["completions"][i][d["completions"][i] != tok.pad_token_id][:1024]
@@ -76,6 +76,8 @@ for i in range(N_SEQ):
                                                    set_clip_extra_ids=[THINK], set_clip_teacher_k=5), params, retain_graph=True))
     g["D"] = flat(torch.autograd.grad(soft_kl_loss(W, hs, ht, labels, fp32=True, tau=TAU, set_clip_k=0, set_clip=CLIP,
                                                    set_clip_teacher_k=5), params, retain_graph=True))
+    g["N"] = flat(torch.autograd.grad(soft_kl_loss(W, hs, ht, labels, fp32=True, tau=TAU, set_clip_k=0, set_clip=CLIP,
+                                                   set_clip_teacher_eps=0.01, set_clip_cap=256), params, retain_graph=True))
     g["noextra"] = flat(torch.autograd.grad(soft_kl_loss(W, hs, ht, labels, fp32=True, tau=TAU, set_clip_k=20,
                                                          set_clip=CLIP), params))
     print(f"seq {i}: cos(B, ref)={F.cosine_similarity(g['B'], g['ref'], 0):.4f}  rel={((g['B']-g['ref']).norm()/g['ref'].norm()):.4f}"

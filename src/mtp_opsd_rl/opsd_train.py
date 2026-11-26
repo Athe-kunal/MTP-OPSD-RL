@@ -151,6 +151,11 @@ class CustomScriptArguments(ScriptArguments):
     soft_kl_set_clip_teacher_k: int = field(
         default=0, metadata={"help": "Also add the teacher's top-k tokens to the clip candidate set (no-grad teacher pass)."}
     )
+    soft_kl_set_clip_teacher_eps: float = field(
+        default=0.0, metadata={"help": "Also add the teacher's nucleus (mass >= 1 - eps) to the clip candidates; bounds the "
+                                       "per-token clipped-gradient error by 2*eps (report §7.3). 0 = off."}
+    )
+    soft_kl_set_clip_cap: int = field(default=256, metadata={"help": "Max teacher-nucleus size per token."})
     soft_kl_set_clip_extra: str = field(
         default="",
         metadata={"help": "Comma-separated tokens always added to the clip candidate set, e.g. '<think>'."},
@@ -339,9 +344,10 @@ if __name__ == "__main__":
         if i is None or i == tokenizer.unk_token_id:
             raise ValueError(f"--soft_kl_set_clip_extra: unknown token {t!r}")
         _extra_ids.append(i)
-    if script_args.soft_kl_set_clip_k or script_args.soft_kl_set_clip_teacher_k:
+    if script_args.soft_kl_set_clip_k or script_args.soft_kl_set_clip_teacher_k or script_args.soft_kl_set_clip_teacher_eps:
         print(f"SET-CLIP: per-entry clip {script_args.soft_kl_set_clip} on student top-{script_args.soft_kl_set_clip_k}"
-              f" + sampled token + extra ids {_extra_ids} + teacher top-{script_args.soft_kl_set_clip_teacher_k}")
+              f" + sampled token + extra ids {_extra_ids} + teacher top-{script_args.soft_kl_set_clip_teacher_k}"
+              f" + teacher nucleus eps={script_args.soft_kl_set_clip_teacher_eps} (cap {script_args.soft_kl_set_clip_cap})")
     trainer = OPSDTrainer(
         model=model_args.model_name_or_path,
         args=training_args,
@@ -371,6 +377,8 @@ if __name__ == "__main__":
         soft_kl_set_clip=script_args.soft_kl_set_clip,
         soft_kl_set_clip_extra_ids=_extra_ids or None,
         soft_kl_set_clip_teacher_k=script_args.soft_kl_set_clip_teacher_k,
+        soft_kl_set_clip_teacher_eps=script_args.soft_kl_set_clip_teacher_eps,
+        soft_kl_set_clip_cap=script_args.soft_kl_set_clip_cap,
     )
 
     if training_args.eval_strategy != "no":

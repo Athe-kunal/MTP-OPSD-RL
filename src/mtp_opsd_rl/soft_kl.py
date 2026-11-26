@@ -68,43 +68,77 @@ def topk_ids(W, h, k, chunk=1024):
     return torch.cat([(h[s:s + chunk] @ W.T).topk(k, -1).indices for s in range(0, h.shape[0], chunk)])
 
 
-def set_clip_correction(W, h_s, h_t, labels, ce_s, ce_t, cand, clip, stats=None):
-    """Per-token term whose gradient w.r.t. the student logits is  q_{C} - Q_C * p,  where C = entries of the
-    candidate set `cand` whose forward-KL term q_v log(q_v / p_v) exceeds `clip`.
+@torch.no_grad()
+def teacher_nucleus_pairs(W, h_t, eps, cap=256, chunk=1024):
+    """Teacher nucleus per row: the smallest set of top tokens with probability mass >= 1 - eps (at most `cap`).
 
-    Added to the soft-KL loss (gradient p - q) it gives  Q_A p - q_A  restricted to `cand` -- exactly OPSD's
-    per-vocabulary-entry clamp(max=clip) gradient whenever every clipped entry is in `cand`.
-    Needs no full-vocabulary tensor with grad: p_v, q_v for v in cand come from the |cand| lm_head rows and each
-    model's log-normaliser, which the CE pair already gives (logsumexp = CE(x) + z_x). No KL is computed.
-
-    h_s [N, d] (grad), h_t [N, d], labels [N], ce_s / ce_t [N] per-token CEs (ce_s with grad), cand [N, K] ids.
-    Returns [N] (0 at ignored positions).
+    Returns ragged (row, token id) pairs. Missing a clipped entry outside this set changes the clipped gradient by at
+    most 2 * (1 - covered mass) <= 2 * eps in L1 (report §7.3), so the candidate-set clip is within that bound.
     """
+    rows, ids = [], []
+    for s in range(0, h_t.shape[0], chunk):
+        q = F.softmax((h_t[s:s + chunk] @ W.T).to(_acc_dtype(h_t)), -1)
+        top_q, top_i = q.topk(cap, -1)
+        take = (top_q.cumsum(-1) - top_q) < 1 - eps                  # keep while mass before this token < 1 - eps
+        r, j = take.nonzero(as_tuple=True)
+        rows.append(r + s)
+        ids.append(top_i[r, j])
+    return torch.cat(rows), torch.cat(ids)
+
+
+def set_clip_correction(W, h_s, h_t, labels, ce_s, ce_t, cand, clip, stats=None, chunk=1 << 16):
+    """Per-token term whose gradient w.r.t. the student logits is  q_C - Q_C * p,  where C = entries of the candidate
+    set whose forward-KL term q_v log(q_v / p_v) exceeds `clip`.
+
+    Added to the soft-KL loss (gradient p - q) it gives  Q_A p - q_A  restricted to the candidates -- exactly OPSD's
+    per-vocabulary-entry clamp(max=clip) gradient whenever every clipped entry is a candidate.
+    Needs no full-vocabulary tensor with grad: p_v, q_v for a candidate come from its lm_head row and each model's
+    log-normaliser, which the CE pair already gives (logsumexp = CE(x) + z_x). No KL is computed.
+
+    cand: [N, K] candidate ids per row, or ragged (rows, ids) pairs. The sampled token is always added, duplicates are
+    removed. Candidates are scored without grad in chunks of `chunk` pairs; only the clipped ones (C, typically about
+    one per token) get a gradient path, so memory does not grow with the candidate-set size.
+    h_s [N, d] (grad), h_t [N, d], labels [N], ce_s / ce_t [N] per-token CEs (ce_s with grad). Returns [N] (0 at
+    ignored positions).
+    """
+    N, V = h_s.shape[0], W.shape[0]
     valid = labels != -100
     lab = labels.clamp(min=0)
-    cand, _ = torch.cat([cand, lab[:, None]], -1).sort(-1)           # include the sampled token; dedupe below
-    dup = torch.zeros_like(cand, dtype=torch.bool)
-    dup[:, 1:] = cand[:, 1:] == cand[:, :-1]
-    WK = W[cand]                                                      # [N, K, d]
-    zs_K = torch.einsum("nd,nkd->nk", h_s, WK)                        # student logits on cand (grad)
-    zs_x = (h_s * W[lab]).sum(-1)                                     # student logit of sampled token (grad)
+    ar = torch.arange(N, device=h_s.device)
+    if isinstance(cand, tuple):
+        rows, ids = cand
+    else:
+        rows, ids = ar[:, None].expand_as(cand).reshape(-1), cand.reshape(-1)
+    key = torch.unique(torch.cat([rows * V + ids, ar * V + lab]))   # + sampled token, deduplicated
+    key = key[valid[key // V]]
+    rows, ids = key // V, key % V
+    zs_x = (h_s * W[lab]).sum(-1)                                     # student logit of the sampled token (grad)
     with torch.no_grad():
-        zt_K = torch.einsum("nd,nkd->nk", h_t, WK)
         lse_s = ce_s.detach() + zs_x.detach()
         lse_t = ce_t.detach() + (h_t * W[lab]).sum(-1)
-        lp = zs_K.detach() - lse_s[:, None]
-        lq = zt_K - lse_t[:, None]
-        q = lq.exp()
-        in_c = (q * (lq - lp) > clip) & ~dup & valid[:, None]
-        qC = q * in_c
-        QC = qC.sum(-1)
+        hs = h_s.detach()
+        in_c, q_all = [], []
+        for s in range(0, rows.numel(), chunk):
+            r, v = rows[s:s + chunk], ids[s:s + chunk]
+            Wv = W[v]
+            lp = (hs[r] * Wv).sum(-1) - lse_s[r]
+            lq = (h_t[r] * Wv).sum(-1) - lse_t[r]
+            q = lq.exp()
+            in_c.append(q * (lq - lp) > clip)
+            q_all.append(q)
+        in_c, q_all = torch.cat(in_c), torch.cat(q_all)
+        rc, vc, qc = rows[in_c], ids[in_c], q_all[in_c]
+        QC = torch.zeros(N, dtype=qc.dtype, device=qc.device).index_add_(0, rc, qc)
     if stats is not None:
-        binds = in_c.any(-1)
         n = valid.sum().clamp_min(1)
+        binds = QC > 0
         stats["setclip_bind_frac"] = (binds.sum() / n).item()
-        stats["setclip_QC_mean_when_binds"] = (QC[binds].mean().item() if binds.any() else 0.0)
-        stats["setclip_nC_mean_when_binds"] = (in_c.sum(-1)[binds].float().mean().item() if binds.any() else 0.0)
-    corr = (qC * zs_K).sum(-1) - QC * (ce_s + zs_x)                  # grad: q_C - Q_C * p   (lse = ce + z_x)
+        stats["setclip_QC_mean_when_binds"] = QC[binds].mean().item() if binds.any() else 0.0
+        stats["setclip_nC_mean_when_binds"] = (rc.numel() / binds.sum()).item() if binds.any() else 0.0
+        stats["setclip_candidates_per_token"] = (rows.numel() / n).item()
+    zc = (h_s[rc] * W[vc]).sum(-1)                                    # student logits of clipped entries (grad)
+    corr = torch.zeros(N, dtype=zc.dtype, device=zc.device).index_add(0, rc, qc.to(zc.dtype) * zc)
+    corr = corr - QC.to(zc.dtype) * (ce_s + zs_x)                     # grad: q_C - Q_C * p   (lse = ce + z_x)
     return corr * valid
 
 
@@ -152,7 +186,8 @@ def proxy_keep_mask(dis, valid, mode, param, seq_ids=None, signed=None):
 
 def soft_kl_loss(W, h_s, h_t, labels, token_clip=None, compute_kl=False, stats=None, fp32=False, tau=1.0,
                  proxy_clip_frac=None, proxy_clip_mode=None, proxy_clip_param=None, seq_ids=None,
-                 set_clip_k=None, set_clip=0.05, set_clip_extra_ids=None, set_clip_teacher_k=0):
+                 set_clip_k=None, set_clip=0.05, set_clip_extra_ids=None, set_clip_teacher_k=0,
+                 set_clip_teacher_eps=0.0, set_clip_cap=256):
     """Loss whose gradient w.r.t. h_s equals that of
         sum_i KL(q_i || p_i) / num_valid                          (token_clip=None)
         sum_i clamp(KL(q_i || p_i), max=token_clip) / num_valid   (per-TOKEN clip)
@@ -180,6 +215,8 @@ def soft_kl_loss(W, h_s, h_t, labels, token_clip=None, compute_kl=False, stats=N
             applied exactly on a small candidate set per token: the student's top-`set_clip_k` tokens, the sampled
             token and `set_clip_extra_ids` (e.g. the <think> id). See set_clip_correction. No KL is computed.
     set_clip_teacher_k: also add the teacher's top-k tokens (one no-grad, chunked h_t @ W.T pass for the indices).
+    set_clip_teacher_eps / set_clip_cap: also add the teacher's nucleus (smallest top set with mass >= 1 - eps, at most
+            `cap` tokens); bounds the per-token error of the clipped gradient by 2 * eps (L1). See teacher_nucleus_pairs.
 
     The returned VALUE is CE_student + CE_teacher (not the KL); only its gradient is meaningful.
     """
@@ -205,19 +242,28 @@ def soft_kl_loss(W, h_s, h_t, labels, token_clip=None, compute_kl=False, stats=N
     # but backward sends  -(grad w.r.t. h_t_aug)  into h_s.
     h_t_aug = h_t + (h_s.detach() - h_s)
 
-    if set_clip_k or set_clip_teacher_k:
+    if set_clip_k or set_clip_teacher_k or set_clip_teacher_eps:
         ce_s = ce_per_token(W, h_s, labels)
         ce_t = ce_per_token(W, h_t_aug, labels)
-        parts = []
+        N = labels.shape[0]
+        ar = torch.arange(N, device=labels.device)
+        rows, ids = [ar[:0]], [ar[:0]]
+
+        def add_dense(cand):
+            rows.append(ar[:, None].expand_as(cand).reshape(-1))
+            ids.append(cand.reshape(-1))
+
         if set_clip_k:
-            parts.append(topk_ids(W, h_s.detach(), set_clip_k))
+            add_dense(topk_ids(W, h_s.detach(), set_clip_k))
         if set_clip_teacher_k:
-            parts.append(topk_ids(W, h_t, set_clip_teacher_k))
-        cand = torch.cat(parts, -1)
+            add_dense(topk_ids(W, h_t, set_clip_teacher_k))
+        if set_clip_teacher_eps:
+            r, v = teacher_nucleus_pairs(W, h_t, set_clip_teacher_eps, set_clip_cap)
+            rows.append(r)
+            ids.append(v)
         if set_clip_extra_ids:
-            extra = torch.as_tensor(set_clip_extra_ids, device=cand.device, dtype=cand.dtype)
-            cand = torch.cat([cand, extra.expand(cand.shape[0], -1)], -1)
-        corr = set_clip_correction(W, h_s, h_t, labels, ce_s, ce_t, cand, set_clip, stats)
+            add_dense(torch.as_tensor(set_clip_extra_ids, device=labels.device).expand(N, -1))
+        corr = set_clip_correction(W, h_s, h_t, labels, ce_s, ce_t, (torch.cat(rows), torch.cat(ids)), set_clip, stats)
         return (ce_s.sum() + ce_t.sum() + corr.sum()) / n_valid
 
     if proxy_clip_frac is not None and proxy_clip_mode is None:

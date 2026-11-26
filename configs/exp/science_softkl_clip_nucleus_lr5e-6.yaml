@@ -1,0 +1,6 @@
+# Science with the nucleus candidate set (report §7.4), at lr 5e-6 like science_{opsd,softkl_clip_t5}_lr5e-6.
+defaults: [data/sdft_science, method/softkl_clip_nucleus]
+run:
+  name: science_softkl_clip_nucleus_lr5e-6
+training:
+  learning_rate: 5.0e-6
