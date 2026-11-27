@@ -69,21 +69,28 @@ def topk_ids(W, h, k, chunk=1024):
 
 
 @torch.no_grad()
-def teacher_nucleus_pairs(W, h_t, eps, cap=256, chunk=1024):
+def teacher_nucleus_pairs(W, h_t, eps, cap=256, chunk=1024, stats=None):
     """Teacher nucleus per row: the smallest set of top tokens with probability mass >= 1 - eps (at most `cap`).
 
     Returns ragged (row, token id) pairs. Missing a clipped entry outside this set changes the clipped gradient by at
     most 2 * (1 - covered mass) <= 2 * eps in L1 (report §7.3), so the candidate-set clip is within that bound.
+    Rows where the top `cap` tokens hold less than 1 - eps lose that guarantee (bound 2 * (1 - their mass));
+    their share is reported as stats["setclip_cap_hit_frac"].
     """
-    rows, ids = [], []
+    rows, ids, n_hit = [], [], 0
     for s in range(0, h_t.shape[0], chunk):
         q = F.softmax((h_t[s:s + chunk] @ W.T).to(_acc_dtype(h_t)), -1)
         top_q, top_i = q.topk(cap, -1)
-        take = (top_q.cumsum(-1) - top_q) < 1 - eps                  # keep while mass before this token < 1 - eps
+        cum = top_q.cumsum(-1)
+        take = (cum - top_q) < 1 - eps                                # keep while mass before this token < 1 - eps
+        n_hit += int((cum[:, -1] < 1 - eps).sum())
         r, j = take.nonzero(as_tuple=True)
         rows.append(r + s)
         ids.append(top_i[r, j])
-    return torch.cat(rows), torch.cat(ids)
+    if stats is not None:
+        stats["setclip_cap_hit_frac"] = n_hit / max(h_t.shape[0], 1)
+    none = torch.zeros(0, dtype=torch.long, device=h_t.device)       # also covers h_t with 0 rows
+    return torch.cat([none, *rows]), torch.cat([none, *ids])
 
 
 def set_clip_correction(W, h_s, h_t, labels, ce_s, ce_t, cand, clip, stats=None, chunk=1 << 16):
@@ -223,6 +230,11 @@ def soft_kl_loss(W, h_s, h_t, labels, token_clip=None, compute_kl=False, stats=N
     W, h_t = W.detach(), h_t.detach()
     if fp32:
         W, h_s, h_t = W.float(), h_s.float(), h_t.float()
+    set_clip_on = bool(set_clip_k or set_clip_teacher_k or set_clip_teacher_eps)
+    if set_clip_on and torch.finfo(h_s.dtype).bits < 32:
+        # the clip test compares q_v log(q_v / p_v) with `set_clip` per entry; in bf16 the log-probs carry ~0.1-nat
+        # errors, so membership in C (and the gradient) would be wrong
+        raise ValueError(f"the candidate-set clip needs fp32 or wider (got {h_s.dtype}); pass fp32=True")
     if tau != 1.0:
         h_s, h_t = h_s / tau, h_t / tau
     valid = labels != -100
@@ -242,7 +254,7 @@ def soft_kl_loss(W, h_s, h_t, labels, token_clip=None, compute_kl=False, stats=N
     # but backward sends  -(grad w.r.t. h_t_aug)  into h_s.
     h_t_aug = h_t + (h_s.detach() - h_s)
 
-    if set_clip_k or set_clip_teacher_k or set_clip_teacher_eps:
+    if set_clip_on:
         ce_s = ce_per_token(W, h_s, labels)
         ce_t = ce_per_token(W, h_t_aug, labels)
         N = labels.shape[0]
@@ -258,8 +270,9 @@ def soft_kl_loss(W, h_s, h_t, labels, token_clip=None, compute_kl=False, stats=N
         if set_clip_teacher_k:
             add_dense(topk_ids(W, h_t, set_clip_teacher_k))
         if set_clip_teacher_eps:
-            r, v = teacher_nucleus_pairs(W, h_t, set_clip_teacher_eps, set_clip_cap)
-            rows.append(r)
+            vi = valid.nonzero(as_tuple=True)[0]                     # padded positions need no nucleus
+            r, v = teacher_nucleus_pairs(W, h_t[vi], set_clip_teacher_eps, set_clip_cap, stats=stats)
+            rows.append(vi[r])
             ids.append(v)
         if set_clip_extra_ids:
             add_dense(torch.as_tensor(set_clip_extra_ids, device=labels.device).expand(N, -1))

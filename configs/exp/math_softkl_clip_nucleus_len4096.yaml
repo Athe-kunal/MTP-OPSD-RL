@@ -1,0 +1,9 @@
+# Math, variant N at 4096 completion tokens (as D@4096, report §6.6); otherwise the paper recipe.
+defaults: [data/opsd_math, method/softkl_clip_nucleus]
+run:
+  name: softkl_nothink_lr5e-6_len4096_nucleus0.01
+  exp_dir: outputs/think_sweep
+training:
+  max_completion_length: 4096
+eval:
+  out_name: eval_combined

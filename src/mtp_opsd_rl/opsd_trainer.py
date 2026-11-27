@@ -255,6 +255,8 @@ class OPSDTrainer(SFTTrainer):
                 raise ValueError("soft_kl reproduces forward KL only; use --beta 0")
             if self.use_thinking_machines_loss or self.top_k_loss is not None:
                 raise ValueError("soft_kl is incompatible with use_tinker_loss and top_k_loss")
+            if (soft_kl_set_clip_k or soft_kl_set_clip_teacher_k or soft_kl_set_clip_teacher_eps) and not soft_kl_fp32:
+                raise ValueError("the soft-KL candidate-set clip needs --soft_kl_fp32 True")
             if self.jsd_token_clip is not None:
                 warnings.warn(
                     "soft_kl ignores --jsd_token_clip (a per-vocab-ENTRY clamp the CE trick cannot express). "

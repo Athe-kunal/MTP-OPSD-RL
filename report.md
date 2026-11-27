@@ -946,3 +946,104 @@ The nucleus match does not drift with training.
 training), accuracy (−0.3, CI [−1.8, +1.2], vs D's −1.4), length (3.5k = OPSD's) and truncation, at soft-KL's memory
 (8.7× below OPSD at 4096). It does not *help* on science because OPSD itself does not (+0.5 n.s.); N is a faithful,
 memory-light OPSD, not a better objective. Single training run per cell.
+
+### 7.5 Math with the nucleus candidate set (ε = 0.01): the principled rule on the original task
+
+`configs/exp/math_softkl_clip_nucleus.yaml`: identical recipe to the §6.6 math runs (non-thinking student, 1024
+completion tokens, lr 5e-6 constant, 100 steps, batch 32, LoRA r64), method N = soft-KL + OPSD's per-entry clip applied
+exactly on the teacher nucleus (1 − 0.01, cap 256) + the sampled token. Training: 49 min, ~10.3 candidates per token
+on average (5 at the start), clip binding on ~39% of tokens. Eval: thinking mode, AIME24 + AIME25 + HMMT25, Avg@12,
+T 1.0, top-p 0.95, 38,912 tokens, step 100.
+
+| Model | aime24 | aime25 | hmmt25 | **all 90** | pass@12 / maj@12 | mean tokens | truncated |
+|---|---|---|---|---|---|---|---|
+| base | 49.2 | 34.2 | 23.6 | **35.6** | 66 / 49 | — | — |
+| OPSD | 55.3 | 41.9 | 27.8 | **41.7** | 67 / 53 | 21.5k | 2.1% |
+| soft-KL (no clip) | 48.9 | 34.4 | 24.7 | **36.0** | 60 / 46 | 17.6k | 0.4% |
+| B (student top-20 + `<think>`) | 53.9 | 43.3 | 28.6 | **41.9** | 63 / 47 | 22.2k | 2.9% |
+| C (B + teacher top-5) | 52.5 | 39.7 | 29.7 | **40.6** | 67 / 51 | 21.6k | 3.5% |
+| D (teacher top-5) | 55.8 | 40.8 | 29.4 | **42.0** | 67 / 53 | 21.7k | 3.1% |
+| **N (teacher nucleus 0.01)** | 53.9 | 41.4 | 27.8 | **41.0** | 69 / 53 | 22.3k | 3.2% |
+
+| Comparison (paired over 90 problems, 95% CI) | diff | 95% CI | better / worse |
+|---|---|---|---|
+| N − base | **+5.4 \*** | [+2.1, +8.8] | 31 / 12 |
+| N − soft-KL | **+5.0 \*** | [+1.8, +8.4] | 31 / 13 |
+| **N − OPSD** | **−0.6** | [−3.0, +1.8] | 19 / 24 |
+| N − D | −1.0 | [−3.5, +1.5] | 17 / 22 |
+| N − B | −0.9 | [−3.6, +1.8] | 21 / 22 |
+
+**Gradient match on the trained N checkpoint** (`outputs/think_sweep/gradcheck_N_math.txt`; all LoRA parameters,
+32 on-policy rollouts of that checkpoint from prompt 1000, training sampler, unpacked forward, per-sequence
+normalization, one snapshot): N vs OPSD fp32 **0.9999** (groups 0.9996–1.0000), norm **1.00×**; vs OPSD as trained
+(bf16) 0.985, equal to OPSD fp32 vs bf16 (0.985). On the same data D 0.996, C 0.999, B 0.937 (norm 1.11×).
+
+**Reading.** On math, N recovers OPSD's gain (+5.4 vs OPSD's +6.0 over base; N − OPSD −0.6, CI [−3.0, +1.8]) with the
+same thinking length (22k) and the gradient of OPSD to cos 0.9999. All clipped variants (OPSD, B, C, D, N) sit within
+~1.5 points of each other and no pair is distinguishable at this sample size; D's nominal 42.0 vs N's 41.0 is noise
+(CI [−3.5, +1.5]) since N's gradient is strictly closer to OPSD's. Combined with §7.3–7.4: N is the only candidate rule
+with a per-token error guarantee (≤ 2ε) that matches OPSD's gradient on all three datasets (top-5 overshoots on
+science and drifts on tool use) and matches OPSD's accuracy on both datasets trained, at soft-KL's memory. It is a
+principled drop-in for OPSD's clipped KL; it is not a better objective than OPSD. Single training run per cell.
+
+### 7.6 Math, nucleus at 4096 completion tokens
+
+`configs/exp/math_softkl_clip_nucleus_len4096.yaml`: §7.5 with `training.max_completion_length=4096` (as D@4096:
+2-GPU DDP × 4 × GA 4, packed forward). Training 2 h 29 min (≈ D@4096's 2 h 30 min). Eval as §7.5.
+
+| Model | aime24 | aime25 | hmmt25 | **all 90** | pass@12 / maj@12 | mean tokens | truncated |
+|---|---|---|---|---|---|---|---|
+| base | 49.2 | 34.2 | 23.6 | **35.6** | 66 / 49 | — | — |
+| OPSD @1024 | 55.3 | 41.9 | 27.8 | **41.7** | 67 / 53 | 21.5k | 2.1% |
+| D @1024 | 55.8 | 40.8 | 29.4 | **42.0** | 67 / 53 | 21.7k | 3.1% |
+| N @1024 | 53.9 | 41.4 | 27.8 | **41.0** | 69 / 53 | 22.3k | 3.2% |
+| D @4096 | 55.3 | 41.7 | 30.6 | **42.5** | 72 / 52 | 21.9k | 2.5% |
+| **N @4096** | 53.6 | 43.1 | 25.6 | **40.7** | 63 / 46 | 21.3k | 2.9% |
+
+| Comparison (paired, 95% CI) | diff | 95% CI | better / worse |
+|---|---|---|---|
+| N@4096 − base | **+5.1 \*** | [+1.1, +8.9] | 35 / 12 |
+| N@4096 − OPSD@1024 | −0.9 | [−3.7, +1.7] | 21 / 19 |
+| N@4096 − N@1024 | −0.3 | [−3.1, +2.4] | 23 / 20 |
+| N@4096 − D@4096 | −1.8 | [−4.1, +0.5] | 20 / 22 |
+
+**Gradient match on the trained N@4096 checkpoint** (`outputs/think_sweep/gradcheck_N4096_math.txt`; same protocol as
+§7.5: all LoRA parameters, 32 on-policy rollouts **capped at 1024 tokens**, unpacked, per-sequence normalization, one
+snapshot): N vs OPSD fp32 **1.0000** (groups 0.9999–1.0000), norm 1.00×; vs OPSD bf16 0.989 (= OPSD fp32 vs bf16);
+D 0.997, C 0.9995, B 0.927 (norm 1.13×).
+
+**Reading.** The 4096 cap changes nothing for N: −0.3 vs N@1024 (n.s.), same thinking length (21–22k). All clipped
+runs (OPSD, D, N at 1024/4096) remain within ~2 points of each other with overlapping CIs; D@4096's 42.5 vs N@4096's
+40.7 (−1.8, CI [−4.1, +0.5]) is not distinguishable, and N's gradient is the closer one to OPSD's. Longer training
+context did not help either method on this eval. Single training run per cell.
+
+### 7.6 Math, nucleus at 4096 completion tokens
+
+`configs/exp/math_softkl_clip_nucleus_len4096.yaml`: §7.5 with `training.max_completion_length=4096` (same DDP layout as
+D@4096: 2 GPUs × 4 × GA 4, packed). Training 2h29m (~6–8 candidates per token, clip binding on ~24% of tokens early).
+
+| Model | aime24 | aime25 | hmmt25 | **all 90** | pass@12 / maj@12 | mean tokens | truncated |
+|---|---|---|---|---|---|---|---|
+| base | 49.2 | 34.2 | 23.6 | **35.6** | 66 / 49 | — | — |
+| OPSD @1024 | 55.3 | 41.9 | 27.8 | **41.7** | 67 / 53 | 21.5k | 2.1% |
+| D @1024 | 55.8 | 40.8 | 29.4 | **42.0** | 67 / 53 | 21.7k | 3.1% |
+| N @1024 | 53.9 | 41.4 | 27.8 | **41.0** | 69 / 53 | 22.3k | 3.2% |
+| D @4096 | 55.3 | 41.7 | 30.6 | **42.5** | 72 / 52 | 21.9k | 2.5% |
+| **N @4096** | 53.6 | 43.1 | 25.6 | **40.7** | 63 / 46 | 21.3k | 2.9% |
+
+| Comparison (paired, 95% CI) | diff | 95% CI | better / worse |
+|---|---|---|---|
+| N@4096 − base | +5.1 \* | [+1.1, +8.9] | 35 / 12 |
+| N@4096 − OPSD@1024 | −0.9 | [−3.7, +1.7] | 21 / 19 |
+| N@4096 − N@1024 | −0.3 | [−3.1, +2.4] | 23 / 20 |
+| N@4096 − D@4096 | −1.8 | [−4.1, +0.5] | 20 / 22 |
+
+**Gradient match on the trained N@4096 checkpoint** (`outputs/think_sweep/gradcheck_N4096_math.txt`; all LoRA
+parameters, 32 on-policy rollouts **capped at 1024 tokens**, unpacked, per-sequence normalization, one snapshot):
+N vs OPSD fp32 **1.0000** (groups 0.9999–1.0000), norm 1.00×; vs OPSD bf16 0.989 (= OPSD fp32 vs bf16).
+D 0.997, C 0.9995, B 0.927 (norm 1.13×).
+
+**Reading.** Training on 4× longer completions changes nothing for N (−0.3 vs N@1024) — as for D (+0.5) and plain
+soft-KL (−1.1, §5). N@4096 stays within noise of OPSD@1024 (−0.9) and of D@4096 (−1.8, CI [−4.1, +0.5]). D's nominal
+lead over N at both lengths (+1.0, +1.8) is consistent in sign but not significant, and N's gradient is the closer
+match to OPSD's, so we read it as noise; a second training seed would be needed to say more. Single training run per cell.

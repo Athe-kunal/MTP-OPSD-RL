@@ -266,3 +266,29 @@ def test_set_clip_nucleus_error_within_bound():
         CK = C & K
         approx = (p - q) + q * CK - (q * CK).sum(-1, keepdim=True) * p
         assert torch.all((approx - exact).abs().sum(-1) <= 2 * eps + 1e-12)
+
+
+def test_set_clip_refuses_low_precision():
+    W, h_s, h_t, labels = make(15)
+    W, h_s, h_t = W.detach().bfloat16(), h_s.detach().bfloat16().requires_grad_(), h_t.bfloat16()
+    try:
+        soft_kl_loss(W, h_s, h_t, labels, set_clip_teacher_eps=0.01, set_clip_cap=V)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("bf16 candidate-set clip should be rejected")
+    soft_kl_loss(W, h_s, h_t, labels, fp32=True, set_clip_teacher_eps=0.01, set_clip_cap=V)  # upcast: allowed
+    soft_kl_loss(W, h_s, h_t, labels)                                         # plain soft-KL: allowed in bf16
+
+
+def test_set_clip_nucleus_cap_hit_stat():
+    """setclip_cap_hit_frac = share of VALID tokens whose top-`cap` teacher mass is below 1 - eps."""
+    W, h_s, h_t, labels = make(16)
+    eps, cap = 0.05, 8
+    q = F.softmax(h_t @ W.T, -1)
+    valid = labels != -100
+    expected = (q.topk(cap, -1).values.sum(-1)[valid] < 1 - eps).double().mean().item()
+    assert 0 < expected < 1
+    stats = {}
+    soft_kl_loss(W, h_s, h_t, labels, set_clip_teacher_eps=eps, set_clip_cap=cap, stats=stats)
+    assert abs(stats["setclip_cap_hit_frac"] - expected) < 1e-12
