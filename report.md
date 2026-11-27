@@ -1047,3 +1047,19 @@ D 0.997, C 0.9995, B 0.927 (norm 1.13×).
 soft-KL (−1.1, §5). N@4096 stays within noise of OPSD@1024 (−0.9) and of D@4096 (−1.8, CI [−4.1, +0.5]). D's nominal
 lead over N at both lengths (+1.0, +1.8) is consistent in sign but not significant, and N's gradient is the closer
 match to OPSD's, so we read it as noise; a second training seed would be needed to say more. Single training run per cell.
+
+### 7.7 Gradient match of the candidate rules, in two figures
+
+![Step-0 candidate sweep](figures/fig5_candidate_sweep.png)
+
+Step 0 (data from §7.3, `outputs/candidate_sweep/*.json`): base model, fresh LoRA, 128 rollouts per dataset, all LoRA
+parameters, fp32 OPSD reference. Only the ε = 0.01 nucleus is within 0.2% of OPSD's direction and 2% of its size on
+all three datasets; teacher top-5 (D) overshoots the size on science (1.63×) and loses direction on tool use (cos 0.946).
+
+![Gradient match on trained checkpoints](figures/fig6_trained_gradcheck.png)
+
+After training (data from §7.4–7.6, `gradcheck_N*.txt`): each trained N checkpoint, 32 rollouts it generated (1024
+tokens), all LoRA parameters. N's direction error (≤ 2×10⁻⁴; bars at the floor mean cos ≥ 0.99995) is 30–200× below the
+gap between OPSD's own fp32 and bf16 versions (dotted line), so N is closer to fp32 OPSD than the bf16 OPSD we trained.
+Not shown: the 4096-token tail of N@4096's rollouts (the check used 1024), and other training steps.
+Figures: `uv run --no-project --with matplotlib --with numpy python src/mtp_opsd_rl/scripts/make_report_figures.py`.
