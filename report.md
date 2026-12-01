@@ -865,6 +865,33 @@ D vs OPSD fp32 **0.996**, vs OPSD as trained (bf16) **0.982**, norm 1.01-1.03×;
 
 ### 7.3 Choosing the candidate set with a guarantee: teacher nucleus vs fixed top-5
 
+**Motivation: why not simply take the KL on the teacher's nucleus?**
+
+*What the memory saving is.* OPSD's cost (48 GB of loss memory at 4096 tokens, §1) is not computing full-vocabulary
+logits but **keeping** `[tokens × V]` tensors (student/teacher log-probs, their difference, the KL entries) alive for
+backward. Our method also computes full rows, but only transiently. The teacher softmax that selects the nucleus runs
+without grad, 1024 positions at a time, each chunk freed. The two cross-entropies are chunked and recomputed in
+backward. Compute is the same order as OPSD's (loss time 7.6 s vs 4.3 s at 4096); memory is 5.5 GB vs 48 GB.
+
+*"KL on the nucleus K" can mean two objectives, and neither is cheaper:*
+
+| objective | gradient w.r.t. student logits | error vs the full KL | cost |
+|---|---|---|---|
+| (a) renormalized top-K KL (sparse distillation; OPSD's `top_k_loss`): softmax of both models over K only | only on the K logits | **unbounded**: the student's mass outside K is never pushed down | cheap |
+| (b) un-renormalized `Σ_{v∈K} q_v log(q_v / p_v)`, p = full student softmax | `Q_K·p − q_K` (mass outside K pushed down via the normalizer) | ≤ 2ε (same argument as the bound below) | needs the student's full log-normalizer **with grad** = the CE trick |
+| **ours**: soft-KL + exact per-entry clip on K | exact `p_v − q_v` on every unclipped entry, clipped entries in K corrected | ≤ 2ε vs OPSD's **clipped** gradient; exact when no clipped entry lies outside K | same as (b) |
+
+- **(a) fails exactly where on-policy training needs it.** The student samples tokens it likes and the teacher
+  doesn't. Those tokens mostly lie outside the teacher's nucleus, so (a) never lowers them, and its error grows with the
+  student's mass outside K, which ε does not control.
+- **(b) is a valid 2ε approximation but uses the same machinery as ours.** It treats the teacher as 0 outside K.
+  Ours keeps the exact gradient there and restricts only the clip decision to K. Ours also contains plain soft-KL as the
+  special case K = ∅.
+- **The nucleus is used to decide *where to clip*, not *where to take the KL*.** The unclipped KL gradient always
+  covers the full vocabulary through the cross-entropies.
+
+(Not measured: (a) and (b) were not run as gradient checks or in training; their errors above are from the math.)
+
 **Rule.** Exact clipped gradient (w.r.t. tempered student logits): `g = (p − q) + (q_C − Q_C·p)`. With candidates K the
 error is `q_{C∖K} − Q_{C∖K}·p`, whose L1 norm is ≤ `2·Q_{C∖K}` ≤ `2·(1 − q(K))`. Taking K = the teacher's nucleus
 (smallest top set with mass ≥ 1 − ε) bounds the per-token error by 2ε on any dataset; fixed top-k has no such bound.
