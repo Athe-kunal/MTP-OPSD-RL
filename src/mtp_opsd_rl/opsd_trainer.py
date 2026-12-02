@@ -173,6 +173,7 @@ class OPSDTrainer(SFTTrainer):
         soft_kl_set_clip_teacher_k: int = 0,
         soft_kl_set_clip_teacher_eps: float = 0.0,
         soft_kl_set_clip_cap: int = 256,
+        soft_kl_ce_impl: str = "torch",
     ):
         self.model_name_or_path = model if isinstance(model, str) else model.config._name_or_path
         self.model_revision = getattr(args, "student_model_revision", None)
@@ -246,6 +247,7 @@ class OPSDTrainer(SFTTrainer):
         self.soft_kl_set_clip_teacher_k = soft_kl_set_clip_teacher_k
         self.soft_kl_set_clip_teacher_eps = soft_kl_set_clip_teacher_eps
         self.soft_kl_set_clip_cap = soft_kl_set_clip_cap
+        self.soft_kl_ce_impl = soft_kl_ce_impl  # "torch" (chunked, checkpointed) | "liger" (fused linear CE)
         if packed_attention and getattr(self.model.config, "_attn_implementation", None) != "flash_attention_2":
             warnings.warn("packed_attention needs attn_implementation=flash_attention_2; falling back to the padded "
                           "forward (RoPE positions jump over prompt padding).")
@@ -915,6 +917,7 @@ class OPSDTrainer(SFTTrainer):
             set_clip_teacher_k=getattr(self, "soft_kl_set_clip_teacher_k", 0),
             set_clip_teacher_eps=getattr(self, "soft_kl_set_clip_teacher_eps", 0.0),
             set_clip_cap=getattr(self, "soft_kl_set_clip_cap", 256),
+            ce_impl=getattr(self, "soft_kl_ce_impl", "torch"),
         )
         for k, v in stats.items():
             self._metrics["train"][f"soft_kl/{k}"].append(v)

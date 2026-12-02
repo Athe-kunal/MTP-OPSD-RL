@@ -1,4 +1,5 @@
 """CPU unit tests for mtp_opsd_rl.soft_kl. Run from repo root: uv run pytest tests -q"""
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -292,3 +293,32 @@ def test_set_clip_nucleus_cap_hit_stat():
     stats = {}
     soft_kl_loss(W, h_s, h_t, labels, set_clip_teacher_eps=eps, set_clip_cap=cap, stats=stats)
     assert abs(stats["setclip_cap_hit_frac"] - expected) < 1e-12
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Liger is a Triton (CUDA) kernel")
+@pytest.mark.parametrize("mode", [{}, {"proxy_clip_frac": 0.2}, {"set_clip_teacher_eps": 0.01, "set_clip_cap": 64},
+                                  {"set_clip_teacher_k": 5}])
+def test_liger_ce_matches_torch(mode):
+    # fp32 at a realistic hidden size; liger must give the same loss and h_s gradient as the chunked torch path
+    g = torch.Generator().manual_seed(0)
+    n, dd, vv = 700, 256, 3000
+    W = torch.randn(vv, dd, generator=g).cuda() * 0.05
+    h_t = torch.randn(n, dd, generator=g).cuda()
+    h_s0 = (h_t + 0.3 * torch.randn(n, dd, generator=g).cuda())
+    labels = torch.randint(0, vv, (n,), generator=g).cuda()
+    labels[::7] = -100
+    out = {}
+    for impl in ("torch", "liger"):
+        h_s = h_s0.clone().requires_grad_()
+        loss = soft_kl_loss(W, h_s, h_t, labels, tau=TAU, ce_impl=impl, **mode)
+        loss.backward()
+        out[impl] = (loss.detach(), h_s.grad)
+    (lt, gt), (ll, gl) = out["torch"], out["liger"]
+    assert torch.allclose(lt, ll, rtol=1e-5, atol=1e-5)
+    assert torch.allclose(gt, gl, rtol=1e-4, atol=1e-7), (gt - gl).abs().max()
+
+
+def test_unknown_ce_impl_raises():
+    W, h_s, h_t, labels = make()
+    with pytest.raises(ValueError, match="ce_impl"):
+        soft_kl_loss(W, h_s, h_t, labels, ce_impl="cce")

@@ -8,7 +8,8 @@ dependencies = [
     "accelerate==1.11.0",
     "datasets>=5.0.1",
     "deepspeed==0.18.2",
-    "flash-attn",
+    "flash-attn; python_full_version < '3.14'",  # the pinned wheel is cp313 (see [tool.uv.sources])
+    "liger-kernel>=0.8.5",
     "math-verify>=0.9.0",
     "nvitop>=1.7.2",
     "omegaconf>=2.4.0",
@@ -32,4 +33,6 @@ build-backend = "hatchling.build"
 packages = ["src/mtp_opsd_rl"]
 
 [tool.uv.sources]
-flash-attn = { url = "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu12torch2.8cxx11abiTRUE-cp313-cp313-linux_x86_64.whl" }
+# Official v2.8.3 wheel (cu12, torch 2.8, cxx11abi, cp313), saved without the "+cu12..." filename tag that its metadata
+# lacks; otherwise uv reinstalls it on every run. Fetch first: python3 tools/fetch_flash_attn_wheel.py
+flash-attn = { path = "wheels/flash_attn-2.8.3-cp313-cp313-linux_x86_64.whl" }

@@ -156,6 +156,10 @@ class CustomScriptArguments(ScriptArguments):
                                        "per-token clipped-gradient error by 2*eps (report §7.3). 0 = off."}
     )
     soft_kl_set_clip_cap: int = field(default=256, metadata={"help": "Max teacher-nucleus size per token."})
+    soft_kl_ce_impl: str = field(
+        default="torch", metadata={"help": "Soft-KL cross-entropy backend: torch (chunked + checkpointed) | liger "
+                                           "(Liger fused linear cross-entropy)."}
+    )
     soft_kl_set_clip_extra: str = field(
         default="",
         metadata={"help": "Comma-separated tokens always added to the clip candidate set, e.g. '<think>'."},
@@ -379,6 +383,7 @@ if __name__ == "__main__":
         soft_kl_set_clip_teacher_k=script_args.soft_kl_set_clip_teacher_k,
         soft_kl_set_clip_teacher_eps=script_args.soft_kl_set_clip_teacher_eps,
         soft_kl_set_clip_cap=script_args.soft_kl_set_clip_cap,
+        soft_kl_ce_impl=script_args.soft_kl_ce_impl,
     )
 
     if training_args.eval_strategy != "no":

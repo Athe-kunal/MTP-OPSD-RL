@@ -51,6 +51,19 @@ def ce_per_token(W, h, labels, chunk=1024):
     return torch.cat(out)
 
 
+def liger_ce_sum(W, h, labels):
+    """ce_sum via Liger's fused linear cross-entropy (Triton). Same value and gradient; the input gradient is
+    computed in the forward pass, so backward does not recompute the [chunk, V] logits. Matmul in h's dtype."""
+    from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
+    return liger_fused_linear_cross_entropy(h, W, labels, ignore_index=-100, reduction="sum")
+
+
+def liger_ce_per_token(W, h, labels):
+    """ce_per_token via Liger. With reduction="none" Liger recomputes the logits in backward (like ce_per_token)."""
+    from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
+    return liger_fused_linear_cross_entropy(h, W, labels, ignore_index=-100, reduction="none")
+
+
 @torch.no_grad()
 def per_token_forward_kl(W, h_s, h_t, chunk=1024):
     """KL(q_i || p_i) VALUE per position, [N]. No grad, chunked: peak memory is one chunk of logits."""
@@ -194,7 +207,7 @@ def proxy_keep_mask(dis, valid, mode, param, seq_ids=None, signed=None):
 def soft_kl_loss(W, h_s, h_t, labels, token_clip=None, compute_kl=False, stats=None, fp32=False, tau=1.0,
                  proxy_clip_frac=None, proxy_clip_mode=None, proxy_clip_param=None, seq_ids=None,
                  set_clip_k=None, set_clip=0.05, set_clip_extra_ids=None, set_clip_teacher_k=0,
-                 set_clip_teacher_eps=0.0, set_clip_cap=256):
+                 set_clip_teacher_eps=0.0, set_clip_cap=256, ce_impl="torch"):
     """Loss whose gradient w.r.t. h_s equals that of
         sum_i KL(q_i || p_i) / num_valid                          (token_clip=None)
         sum_i clamp(KL(q_i || p_i), max=token_clip) / num_valid   (per-TOKEN clip)
@@ -225,8 +238,15 @@ def soft_kl_loss(W, h_s, h_t, labels, token_clip=None, compute_kl=False, stats=N
     set_clip_teacher_eps / set_clip_cap: also add the teacher's nucleus (smallest top set with mass >= 1 - eps, at most
             `cap` tokens); bounds the per-token error of the clipped gradient by 2 * eps (L1). See teacher_nucleus_pairs.
 
+    ce_impl: "torch" (chunked + checkpointed F.cross_entropy) or "liger" (Liger fused linear cross-entropy).
+            Only the two CEs change; the nucleus / top-k / KL-logging passes stay chunked PyTorch.
+
     The returned VALUE is CE_student + CE_teacher (not the KL); only its gradient is meaningful.
     """
+    impls = {"torch": (ce_sum, ce_per_token), "liger": (liger_ce_sum, liger_ce_per_token)}  # built per call: patchable
+    if ce_impl not in impls:
+        raise ValueError(f"ce_impl must be one of {sorted(impls)}, got {ce_impl!r}")
+    ce_tot, ce_tok = impls[ce_impl]
     W, h_t = W.detach(), h_t.detach()
     if fp32:
         W, h_s, h_t = W.float(), h_s.float(), h_t.float()
@@ -255,8 +275,8 @@ def soft_kl_loss(W, h_s, h_t, labels, token_clip=None, compute_kl=False, stats=N
     h_t_aug = h_t + (h_s.detach() - h_s)
 
     if set_clip_on:
-        ce_s = ce_per_token(W, h_s, labels)
-        ce_t = ce_per_token(W, h_t_aug, labels)
+        ce_s = ce_tok(W, h_s, labels)
+        ce_t = ce_tok(W, h_t_aug, labels)
         N = labels.shape[0]
         ar = torch.arange(N, device=labels.device)
         rows, ids = [ar[:0]], [ar[:0]]
@@ -282,8 +302,8 @@ def soft_kl_loss(W, h_s, h_t, labels, token_clip=None, compute_kl=False, stats=N
     if proxy_clip_frac is not None and proxy_clip_mode is None:
         proxy_clip_mode, proxy_clip_param = "frac", proxy_clip_frac
     if proxy_clip_mode is not None:
-        ce_s = ce_per_token(W, h_s, labels)                      # -log p(x)   (with grad)
-        ce_t = ce_per_token(W, h_t_aug, labels)                  # -log q(x)   (value from h_t)
+        ce_s = ce_tok(W, h_s, labels)                            # -log p(x)   (with grad)
+        ce_t = ce_tok(W, h_t_aug, labels)                        # -log q(x)   (value from h_t)
         signed = (ce_t - ce_s).detach()                          # log p(x) - log q(x)
         dis = signed.abs()                                       # |log p(x) - log q(x)|
         keep = proxy_keep_mask(dis, valid, proxy_clip_mode, proxy_clip_param, seq_ids, signed=signed)
@@ -295,4 +315,4 @@ def soft_kl_loss(W, h_s, h_t, labels, token_clip=None, compute_kl=False, stats=N
         return ((ce_s + ce_t) * keep).sum() / n_valid           # dropped tokens: zero grad, stay in denominator
 
     # grad wrt h_s:  W^T(p - e_x)  +  (-1) * W^T(q - e_x)  =  W^T(p - q)
-    return (ce_sum(W, h_s, labels) + ce_sum(W, h_t_aug, labels)) / n_valid
+    return (ce_tot(W, h_s, labels) + ce_tot(W, h_t_aug, labels)) / n_valid

@@ -4,6 +4,16 @@ On-policy self-distillation (OPSD, *Self-Distilled Reasoner*) with **soft-KL**: 
 cross-entropies (Teoh 2026, *Multi-Token Prediction Done Right*), so no full-vocabulary logits are kept for backward,
 plus OPSD's per-entry clip applied exactly on a few candidate tokens. Results and analysis: [report.md](report.md).
 
+## Setup
+
+```bash
+python3 tools/fetch_flash_attn_wheel.py   # official flash-attn 2.8.3 wheel -> wheels/ (sha256-checked)
+uv sync
+```
+
+The flash-attn wheel is saved without upstream's `+cu12torch2.8cxx11abiTRUE` filename tag, which its metadata lacks;
+with the tag, uv reinstalls flash-attn on every `uv run`.
+
 ## Layout
 
 | Path | What |
@@ -15,6 +25,7 @@ plus OPSD's per-entry clip applied exactly on a few candidate tokens. Results an
 | `src/mtp_opsd_rl/soft_kl.py`, `packing.py` | soft-KL loss and the packed (varlen) forward |
 | `src/mtp_opsd_rl/eval/eval_combined.py` | vLLM evaluator (Avg@n / pass@n / maj@n, sharded over GPUs) |
 | `src/mtp_opsd_rl/scripts/analyze_eval.py` | result tables + paired bootstrap CIs |
+| `tools/fetch_flash_attn_wheel.py` | one-time setup: fetch the pinned flash-attn wheel |
 | `tests/` | CPU tests (`test_*.py`) and GPU checks (`gpu_*.py`) |
 
 ## Running an experiment
