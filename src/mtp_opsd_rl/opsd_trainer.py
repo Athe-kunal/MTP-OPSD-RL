@@ -62,7 +62,7 @@ from trl.trainer.utils import (
 )
 from trl.experimental.gold.gold_config import GOLDConfig
 from data_collator import SelfDistillationDataCollator
-from soft_kl import soft_kl_loss
+from soft_kl import chunked_forward_kl, soft_kl_loss
 from packing import pack, predictor_rows
 
 
@@ -174,6 +174,7 @@ class OPSDTrainer(SFTTrainer):
         soft_kl_set_clip_teacher_eps: float = 0.0,
         soft_kl_set_clip_cap: int = 256,
         soft_kl_ce_impl: str = "torch",
+        chunked_kl: bool = False,
     ):
         self.model_name_or_path = model if isinstance(model, str) else model.config._name_or_path
         self.model_revision = getattr(args, "student_model_revision", None)
@@ -248,6 +249,8 @@ class OPSDTrainer(SFTTrainer):
         self.soft_kl_set_clip_teacher_eps = soft_kl_set_clip_teacher_eps
         self.soft_kl_set_clip_cap = soft_kl_set_clip_cap
         self.soft_kl_ce_impl = soft_kl_ce_impl  # "torch" (chunked, checkpointed) | "liger" (fused linear CE)
+        # OPSD's explicit (per-entry clipped) forward KL, computed exactly but chunked on the hidden states
+        self.chunked_kl = chunked_kl
         if packed_attention and getattr(self.model.config, "_attn_implementation", None) != "flash_attention_2":
             warnings.warn("packed_attention needs attn_implementation=flash_attention_2; falling back to the padded "
                           "forward (RoPE positions jump over prompt padding).")
@@ -265,6 +268,13 @@ class OPSDTrainer(SFTTrainer):
                     "Use --soft_kl_token_clip for a per-TOKEN clip."
                 )
             print(f"\n{'='*80}\nSOFT-KL MODE: token_clip={soft_kl_token_clip}, log_kl={soft_kl_log_kl}\n{'='*80}\n")
+
+        if self.chunked_kl:
+            if self.soft_kl:
+                raise ValueError("chunked_kl and soft_kl are alternative losses; set one")
+            if self.beta != 0 or self.use_thinking_machines_loss or self.top_k_loss is not None:
+                raise ValueError("chunked_kl computes the forward KL only: needs --beta 0, no use_tinker_loss, "
+                                 "no top_k_loss")
 
         # Peak-memory profiling of the loss forward+backward (set OPSD_MEM_PROFILE=1)
         self._mem_profile = os.environ.get("OPSD_MEM_PROFILE", "0") == "1"
@@ -703,8 +713,8 @@ class OPSDTrainer(SFTTrainer):
 
         Memory optimization: Extract only needed log-probs immediately and free large tensors.
         """
-        if self.soft_kl:
-            return self._compute_soft_kl_loss(model, inputs, return_outputs)
+        if self.soft_kl or getattr(self, "chunked_kl", False):
+            return self._compute_hidden_state_loss(model, inputs, return_outputs)
 
         # Get batch-level prompt lengths
         student_prompt_len = inputs["student_prompt_length"]
@@ -860,8 +870,9 @@ class OPSDTrainer(SFTTrainer):
             return store[-1][0][rows]                                       # [B, C, d]
         return model(attention_mask=None, **kwargs).logits[0][rows]         # [B, C, V]
 
-    def _compute_soft_kl_loss(self, model, inputs, return_outputs=False):
-        """Forward KL(teacher || student) via the KL gradient-recovery trick.
+    def _compute_hidden_state_loss(self, model, inputs, return_outputs=False):
+        """Forward KL(teacher || student) from the post-norm hidden states: via the KL gradient-recovery trick
+        (soft_kl), or OPSD's explicit per-entry clipped loss computed in checkpointed chunks (chunked_kl).
 
         Same positions, mask, temperature and normalization as the explicit beta=0 path,
         but we take the post-norm hidden states instead of logits (logits_to_keep=1), so
@@ -897,28 +908,32 @@ class OPSDTrainer(SFTTrainer):
 
         d = h_s.shape[-1]
         stats = {}
-        loss = soft_kl_loss(
-            W,
-            h_s.reshape(-1, d),
-            h_t.reshape(-1, d),
-            labels.reshape(-1),
-            token_clip=self.soft_kl_token_clip,
-            compute_kl=self.soft_kl_log_kl,
-            stats=stats,
-            fp32=getattr(self, "soft_kl_fp32", False),
-            tau=self.temperature,
-            proxy_clip_frac=getattr(self, "soft_kl_proxy_clip_frac", None),
-            proxy_clip_mode=getattr(self, "soft_kl_proxy_clip_mode", None),
-            proxy_clip_param=getattr(self, "soft_kl_proxy_clip_param", None),
-            seq_ids=torch.arange(labels.shape[0], device=labels.device).repeat_interleave(labels.shape[1]),
-            set_clip_k=getattr(self, "soft_kl_set_clip_k", None),
-            set_clip=getattr(self, "soft_kl_set_clip", 0.05),
-            set_clip_extra_ids=getattr(self, "soft_kl_set_clip_extra_ids", None),
-            set_clip_teacher_k=getattr(self, "soft_kl_set_clip_teacher_k", 0),
-            set_clip_teacher_eps=getattr(self, "soft_kl_set_clip_teacher_eps", 0.0),
-            set_clip_cap=getattr(self, "soft_kl_set_clip_cap", 256),
-            ce_impl=getattr(self, "soft_kl_ce_impl", "torch"),
-        )
+        if getattr(self, "chunked_kl", False):
+            loss = chunked_forward_kl(W, h_s.reshape(-1, d), h_t.reshape(-1, d), labels.reshape(-1),
+                                      clip=self.jsd_token_clip, tau=self.temperature)
+        else:
+            loss = soft_kl_loss(
+                W,
+                h_s.reshape(-1, d),
+                h_t.reshape(-1, d),
+                labels.reshape(-1),
+                token_clip=self.soft_kl_token_clip,
+                compute_kl=self.soft_kl_log_kl,
+                stats=stats,
+                fp32=getattr(self, "soft_kl_fp32", False),
+                tau=self.temperature,
+                proxy_clip_frac=getattr(self, "soft_kl_proxy_clip_frac", None),
+                proxy_clip_mode=getattr(self, "soft_kl_proxy_clip_mode", None),
+                proxy_clip_param=getattr(self, "soft_kl_proxy_clip_param", None),
+                seq_ids=torch.arange(labels.shape[0], device=labels.device).repeat_interleave(labels.shape[1]),
+                set_clip_k=getattr(self, "soft_kl_set_clip_k", None),
+                set_clip=getattr(self, "soft_kl_set_clip", 0.05),
+                set_clip_extra_ids=getattr(self, "soft_kl_set_clip_extra_ids", None),
+                set_clip_teacher_k=getattr(self, "soft_kl_set_clip_teacher_k", 0),
+                set_clip_teacher_eps=getattr(self, "soft_kl_set_clip_teacher_eps", 0.0),
+                set_clip_cap=getattr(self, "soft_kl_set_clip_cap", 256),
+                ce_impl=getattr(self, "soft_kl_ce_impl", "torch"),
+            )
         for k, v in stats.items():
             self._metrics["train"][f"soft_kl/{k}"].append(v)
 

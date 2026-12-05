@@ -1,0 +1,8 @@
+title: MTP-OPSD-RL
+description: Notes on on-policy self-distillation and the KL gradient-recovery trick
+theme: minima
+baseurl: /MTP-OPSD-RL
+url: https://athe-kunal.github.io
+markdown: kramdown
+kramdown:
+  input: GFM

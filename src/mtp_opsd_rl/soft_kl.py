@@ -64,6 +64,35 @@ def liger_ce_per_token(W, h, labels):
     return liger_fused_linear_cross_entropy(h, W, labels, ignore_index=-100, reduction="none")
 
 
+def _clipped_kl_chunk(h_s, h_t, W, labels, clip):
+    lp = F.log_softmax((h_s @ W.T).to(_acc_dtype(h_s)), -1)
+    with torch.no_grad():
+        lq = F.log_softmax((h_t @ W.T).to(_acc_dtype(h_t)), -1)
+    kl = lq.exp() * (lq - lp)                      # q_v log(q_v / p_v), as F.kl_div(lp, lq, log_target=True)
+    if clip is not None:
+        kl = kl.clamp(max=clip)                    # OPSD's per-entry clip: clipped entries get zero gradient
+    return (kl.sum(-1) * (labels != -100)).sum()
+
+
+def chunked_forward_kl(W, h_s, h_t, labels, clip=None, tau=1.0, fp32=True, chunk=1024):
+    """OPSD's explicit loss sum_i sum_v min(q_v log(q_v / p_v), clip) / num_valid, computed exactly on every vocabulary
+    entry but chunked + checkpointed: each chunk's [chunk, V] planes are freed after the forward and rebuilt in the
+    backward, so peak memory is one chunk. The baseline soft-KL must beat (no trick, no candidate set)."""
+    W, h_t = W.detach(), h_t.detach()
+    if fp32:  # at least fp32, never a downcast
+        W, h_s, h_t = W.to(_acc_dtype(W)), h_s.to(_acc_dtype(h_s)), h_t.to(_acc_dtype(h_t))
+    if tau != 1.0:
+        h_s, h_t = h_s / tau, h_t / tau
+    n_valid = (labels != -100).sum().clamp_min(1)
+    total = h_s.new_zeros((), dtype=_acc_dtype(h_s))
+    for s in range(0, h_s.shape[0], chunk):
+        yc = labels[s:s + chunk]
+        if (yc != -100).any():
+            total = total + checkpoint(_clipped_kl_chunk, h_s[s:s + chunk], h_t[s:s + chunk], W, yc, clip,
+                                       use_reentrant=False)
+    return total / n_valid
+
+
 @torch.no_grad()
 def per_token_forward_kl(W, h_s, h_t, chunk=1024):
     """KL(q_i || p_i) VALUE per position, [N]. No grad, chunked: peak memory is one chunk of logits."""

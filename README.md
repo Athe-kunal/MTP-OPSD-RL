@@ -3,6 +3,8 @@
 On-policy self-distillation (OPSD, *Self-Distilled Reasoner*) with **soft-KL**: the forward-KL gradient from two
 cross-entropies (Teoh 2026, *Multi-Token Prediction Done Right*), so no full-vocabulary logits are kept for backward,
 plus OPSD's per-entry clip applied exactly on a few candidate tokens. Results and analysis: [report.md](report.md).
+Blog post: [athe-kunal.github.io/MTP-OPSD-RL](https://athe-kunal.github.io/MTP-OPSD-RL/), built by GitHub Pages from
+`docs/` (Settings → Pages → branch `main`, folder `/docs`).
 
 ## Setup
 
@@ -26,6 +28,7 @@ with the tag, uv reinstalls flash-attn on every `uv run`.
 | `src/mtp_opsd_rl/eval/eval_combined.py` | vLLM evaluator (Avg@n / pass@n / maj@n, sharded over GPUs) |
 | `src/mtp_opsd_rl/scripts/analyze_eval.py` | result tables + paired bootstrap CIs |
 | `tools/fetch_flash_attn_wheel.py` | one-time setup: fetch the pinned flash-attn wheel |
+| `docs/` | blog post (GitHub Pages, Jekyll + minima) and every figure (`docs/assets/figures/`) |
 | `tests/` | CPU tests (`test_*.py`) and GPU checks (`gpu_*.py`) |
 
 ## Running an experiment

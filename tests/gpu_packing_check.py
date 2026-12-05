@@ -80,7 +80,7 @@ def make_stub(packed, soft_kl=True, fp32=True):
         use_ema_teacher=False, fixed_teacher=True, accelerator=SimpleNamespace(unwrap_model=lambda m: m),
         _metrics={"train": defaultdict(list)}, generalized_jsd_loss=OPSDTrainer.generalized_jsd_loss)
     s._completion_forward = MethodType(OPSDTrainer._completion_forward, s)
-    s._compute_soft_kl_loss = MethodType(OPSDTrainer._compute_soft_kl_loss, s)
+    s._compute_hidden_state_loss = MethodType(OPSDTrainer._compute_hidden_state_loss, s)
     return s
 
 

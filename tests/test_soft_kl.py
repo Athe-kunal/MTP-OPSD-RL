@@ -322,3 +322,18 @@ def test_unknown_ce_impl_raises():
     W, h_s, h_t, labels = make()
     with pytest.raises(ValueError, match="ce_impl"):
         soft_kl_loss(W, h_s, h_t, labels, ce_impl="cce")
+
+
+def test_chunked_kl_matches_opsd_clipped_loss():
+    # exact per-entry clip on every vocabulary entry: value and gradient equal OPSD's loss, independent of the chunking
+    from mtp_opsd_rl.soft_kl import chunked_forward_kl
+    W, h_s, h_t, labels = make(12)
+    h_s2 = (h_s * 2).detach().requires_grad_(); h_t2 = h_t * 2
+    for clip in (None, 0.05):
+        ref = _clipped_ref(h_s2 / TAU, h_t2 / TAU, W, labels, clip) if clip else repo_forward_kl(h_s2, h_t2, W, labels, TAU)
+        out = chunked_forward_kl(W, h_s2, h_t2, labels, clip=clip, tau=TAU, chunk=7)
+        assert torch.allclose(out, ref, atol=1e-12)
+        assert torch.allclose(grad_hs(out, h_s2), grad_hs(ref, h_s2), atol=1e-12)
+    # the clip must bind here, or the clipped case above would not test it
+    assert not torch.allclose(chunked_forward_kl(W, h_s2, h_t2, labels, clip=0.05, tau=TAU),
+                              chunked_forward_kl(W, h_s2, h_t2, labels, tau=TAU))

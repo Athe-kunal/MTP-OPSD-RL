@@ -95,7 +95,7 @@ def make_stub(soft_kl, token_clip=None, fp32=False, log_kl=False):
         generalized_jsd_loss=OPSDTrainer.generalized_jsd_loss, packed_attention=not args.legacy_padded,
     )
     s._completion_forward = MethodType(OPSDTrainer._completion_forward, s)
-    s._compute_soft_kl_loss = MethodType(OPSDTrainer._compute_soft_kl_loss, s)
+    s._compute_hidden_state_loss = MethodType(OPSDTrainer._compute_hidden_state_loss, s)
     return s
 
 

@@ -29,10 +29,9 @@ p = argparse.ArgumentParser()
 p.add_argument("--rollouts", required=True)
 p.add_argument("--lengths", type=int, nargs="+", default=[1024, 2048, 4096])
 p.add_argument("--methods", nargs="+", default=["explicit", "soft_kl"],
-               help="explicit | soft_kl | soft_kl_fp32 | soft_kl_fp32_B | soft_kl_fp32_D | soft_kl_fp32_N (nucleus 0.01)")
+               help="explicit | explicit_chunked (OPSD's clipped loss, exact, chunked on hidden states) | soft_kl | soft_kl_fp32 | soft_kl_fp32_B | soft_kl_fp32_D | soft_kl_fp32_N (nucleus 0.01)")
 p.add_argument("--ce_impls", nargs="+", default=["torch"],
-               help="soft-KL CE backends to run (torch | liger); with several, the LoRA gradient of each is compared "
-                    "with the first one's (cos, relative L2 error)")
+               help="soft-KL CE backends to run (torch | liger)")
 p.add_argument("--reps", type=int, default=3, help="timed repetitions per config (after 1 warm-up)")
 p.add_argument("--jsd_token_clip", type=float, default=0.05)
 p.add_argument("--out", default="outputs/bench_memory_once/results.json")
@@ -58,9 +57,9 @@ model.train()
 
 
 def make_stub(method, ce_impl="torch"):
-    """Just enough of OPSDTrainer for compute_loss / _compute_soft_kl_loss to run unchanged."""
+    """Just enough of OPSDTrainer for compute_loss / _compute_hidden_state_loss to run unchanged."""
     s = SimpleNamespace(
-        soft_kl=method.startswith("soft_kl"), soft_kl_token_clip=None, soft_kl_log_kl=False,
+        soft_kl=method.startswith("soft_kl"), chunked_kl=method == "explicit_chunked", soft_kl_token_clip=None, soft_kl_log_kl=False,
         soft_kl_fp32=method.startswith("soft_kl_fp32"),
         mask_first_completion_token=False,
         # exact OPSD clip on a candidate set (report §6.6): B = student top-20 + <think>, D = teacher top-5
@@ -77,7 +76,7 @@ def make_stub(method, ce_impl="torch"):
     )
     s._completion_forward = MethodType(OPSDTrainer._completion_forward, s)
     s._maybe_mask_first = MethodType(OPSDTrainer._maybe_mask_first, s)
-    s._compute_soft_kl_loss = MethodType(OPSDTrainer._compute_soft_kl_loss, s)
+    s._compute_hidden_state_loss = MethodType(OPSDTrainer._compute_hidden_state_loss, s)
     return s
 
 
@@ -129,6 +128,7 @@ def run_once(stub, inputs):
 results = []
 for L in args.lengths:
     inputs = build_inputs(L)
+    ref_grad = None  # LoRA gradient of the first config at this L: every later one is compared with it
     for method, ce_impl in [(m, c) for m in args.methods for c in (args.ce_impls if m.startswith("soft_kl") else ["-"])]:
         stub = make_stub(method, ce_impl if ce_impl != "-" else "torch")
         rec = {"L": L, "method": method, "ce_impl": ce_impl, "B": completions.shape[0],
@@ -148,9 +148,9 @@ for L in args.lengths:
                        loss=reps[0]["loss"])
             g = lora_grad()
             rec["grad_relerr_rerun"] = ((g - g_warm).norm() / g_warm.norm()).item()  # same config twice: noise floor
-            if ce_impl == args.ce_impls[0]:
+            if ref_grad is None:
                 ref_grad = g
-            elif ce_impl != "-":
+            else:
                 rec.update(grad_cos_vs_ref=torch.nn.functional.cosine_similarity(g, ref_grad, dim=0).item(),
                            grad_relerr_vs_ref=((g - ref_grad).norm() / ref_grad.norm()).item())
         except torch.cuda.OutOfMemoryError:
@@ -162,7 +162,7 @@ for L in args.lengths:
 
 pathlib.Path(args.out).write_text(json.dumps(results, indent=2))
 
-print("\n| L | method | CE | status | loss fwd+bwd delta GB | peak alloc GB | peak reserved GB | time s | grad cos / rel err vs first CE |")
+print("\n| L | method | CE | status | loss fwd+bwd delta GB | peak alloc GB | peak reserved GB | time s | grad cos / rel err vs first config |")
 print("|---|---|---|---|---|---|---|---|---|")
 for r in results:
     par = f"{r['grad_cos_vs_ref']:.6f} / {r['grad_relerr_vs_ref']:.1e}" if "grad_cos_vs_ref" in r else "-"

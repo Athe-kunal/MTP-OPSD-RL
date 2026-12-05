@@ -34,7 +34,7 @@ loss adds on top of the model weights. Scripts: `src/mtp_opsd_rl/scripts/gen_onc
 - Cross-check: end-to-end training at 1024 measured 13.6–14.1 GB (explicit) and 2.35 GB (soft-KL) for
   the loss, matching the isolated benchmark.
 
-![Loss memory vs completion length](figures/fig1_loss_memory.png)
+![Loss memory vs completion length](docs/assets/figures/fig1_loss_memory.png)
 
 ## 2. End-to-end: what fits on an 80 GB GPU
 
@@ -488,7 +488,7 @@ steps; DDP on 2 GPUs, effective batch 32). Run: `opsd_nothink_len1024_noclip`. T
 | **OPSD clip off − OPSD** | **−7.6 *** | [−11.3, −4.1] | 11 / 37 |
 | OPSD clip off − soft-KL | −1.9 | [−4.3, +0.4] | 13 / 27 |
 
-![Avg@12 difference vs base, all paper-recipe runs](figures/fig2_eval_vs_base.png)
+![Avg@12 difference vs base, all paper-recipe runs](docs/assets/figures/fig2_eval_vs_base.png)
 
 **Conclusion.** With the clip off, OPSD's own loss falls to base level (34.1), alongside soft-KL (36.0;
 the two are not significantly different). So soft-KL is not broken: it behaves like the objective it
@@ -516,7 +516,7 @@ take. The first completion token (template artifact, §5) is masked. Script:
   soft-KL pulls hard toward the teacher's strongly preferred entry, while the clipped gradient zeroes that pull
   and pushes that entry *down* through normalization (`Q_A·p_v`), shifting mass to the teacher's other choices.
 
-![Per-token cosine between soft-KL and the clipped gradient](figures/fig3_token_direction.png)
+![Per-token cosine between soft-KL and the clipped gradient](docs/assets/figures/fig3_token_direction.png)
 
 **Candidates.**
 - *KL-free, token level* (grey): geometric-mixture teacher `h_s + λ(h_t − h_s)`, the same with a per-token λ from
@@ -528,7 +528,7 @@ take. The first completion token (template artifact, §5) is masked. Script:
   rows per token and keeps soft-KL's memory profile. K = student top-k (vLLM can return it with the sampled tokens via
   `logprobs=k`, no extra pass) or teacher top-k (needs the teacher's logits, one no-grad chunked pass, no KL).
 
-![Screening: cosine with OPSD's clipped gradient](figures/fig4_proxy_screen.png)
+![Screening: cosine with OPSD's clipped gradient](docs/assets/figures/fig4_proxy_screen.png)
 
 **Result.**
 - Every KL-free token-level proxy plateaus at cosine 0.79–0.89 (soft-KL itself: 0.82). The rule that scored best
@@ -1077,13 +1077,13 @@ match to OPSD's, so we read it as noise; a second training seed would be needed 
 
 ### 7.7 Gradient match of the candidate rules, in two figures
 
-![Step-0 candidate sweep](figures/fig5_candidate_sweep.png)
+![Step-0 candidate sweep](docs/assets/figures/fig5_candidate_sweep.png)
 
 Step 0 (data from §7.3, `outputs/candidate_sweep/*.json`): base model, fresh LoRA, 128 rollouts per dataset, all LoRA
 parameters, fp32 OPSD reference. Only the ε = 0.01 nucleus is within 0.2% of OPSD's direction and 2% of its size on
 all three datasets; teacher top-5 (D) overshoots the size on science (1.63×) and loses direction on tool use (cos 0.946).
 
-![Gradient match on trained checkpoints](figures/fig6_trained_gradcheck.png)
+![Gradient match on trained checkpoints](docs/assets/figures/fig6_trained_gradcheck.png)
 
 After training (data from §7.4–7.6, `gradcheck_N*.txt`): each trained N checkpoint, 32 rollouts it generated (1024
 tokens), all LoRA parameters. N's direction error (≤ 2×10⁻⁴; bars at the floor mean cos ≥ 0.99995) is 30–200× below the

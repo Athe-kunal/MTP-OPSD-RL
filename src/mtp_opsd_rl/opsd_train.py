@@ -156,6 +156,10 @@ class CustomScriptArguments(ScriptArguments):
                                        "per-token clipped-gradient error by 2*eps (report §7.3). 0 = off."}
     )
     soft_kl_set_clip_cap: int = field(default=256, metadata={"help": "Max teacher-nucleus size per token."})
+    chunked_kl: bool = field(
+        default=False, metadata={"help": "OPSD's explicit forward KL (with --jsd_token_clip as its per-entry clip), "
+                                         "computed exactly in checkpointed chunks on the hidden states. Needs --beta 0."}
+    )
     soft_kl_ce_impl: str = field(
         default="torch", metadata={"help": "Soft-KL cross-entropy backend: torch (chunked + checkpointed) | liger "
                                            "(Liger fused linear cross-entropy)."}
@@ -384,6 +388,7 @@ if __name__ == "__main__":
         soft_kl_set_clip_teacher_eps=script_args.soft_kl_set_clip_teacher_eps,
         soft_kl_set_clip_cap=script_args.soft_kl_set_clip_cap,
         soft_kl_ce_impl=script_args.soft_kl_ce_impl,
+        chunked_kl=script_args.chunked_kl,
     )
 
     if training_args.eval_strategy != "no":
